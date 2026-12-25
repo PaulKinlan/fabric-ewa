@@ -152,6 +152,8 @@ function renderSafeTree(spec, pluginId, worker) {
 
 const state = {
   version: 1,
+  inspectApp: "workbench",
+  apps: [],
   linkedPlugins: [],
   samples: [],
   userPlugins: new Map(), // id -> { manifest, source, enabled }
@@ -512,17 +514,43 @@ for (const btn of document.querySelectorAll("[data-ftab]")) {
   });
 }
 
+function fabricBaseFor(appId) {
+  return appId === "workbench" ? "/_fabric" : `/demos/${appId}/_fabric`;
+}
+
+function openInspectorFor(appId) {
+  state.inspectApp = appId;
+  const sel = document.getElementById("fabric-app-select");
+  if (sel) sel.value = appId;
+  inboxConv = null;
+  clearNode(document.getElementById("fabric-inbox-log"));
+  document.getElementById("fabric-file-path").textContent = "Select a file";
+  document.getElementById("fabric-file-hash").textContent = "";
+  document.getElementById("fabric-file-body").textContent = "";
+  fabricDrawer.hidden = false;
+  customizeDrawer.hidden = true;
+  loadFabricSource();
+  loadFabricPrs();
+  loadFabricData();
+  postHeight();
+}
+
+document.getElementById("fabric-app-select").addEventListener("change", (ev) => {
+  openInspectorFor(ev.target.value);
+});
+
 async function loadFabricSource() {
   const listEl = document.getElementById("fabric-file-list");
   clearNode(listEl);
-  const res = await fetch("/_fabric/source/live");
+  const base = fabricBaseFor(state.inspectApp);
+  const res = await fetch(`${base}/source/live`);
   const files = await res.json();
   for (const [path, hash] of Object.entries(files)) {
     const btn = el("button", { type: "button", className: "file-btn", textContent: path });
     btn.addEventListener("click", async () => {
       document.getElementById("fabric-file-path").textContent = path;
       document.getElementById("fabric-file-hash").textContent = `sha256: ${hash}`;
-      const fRes = await fetch(`/_fabric/source/live/${path.split("/").map(encodeURIComponent).join("/")}`);
+      const fRes = await fetch(`${base}/source/live/${path.split("/").map(encodeURIComponent).join("/")}`);
       document.getElementById("fabric-file-body").textContent = await fRes.text();
       postHeight();
     });
@@ -533,11 +561,12 @@ async function loadFabricSource() {
 async function loadFabricPrs() {
   const listEl = document.getElementById("fabric-pr-list");
   clearNode(listEl);
-  const res = await fetch("/_fabric/pull-requests");
+  const base = fabricBaseFor(state.inspectApp);
+  const res = await fetch(`${base}/pull-requests`);
   const data = await res.json();
   const prs = data.pullRequests || [];
   if (prs.length === 0) {
-    listEl.appendChild(el("p", { className: "muted-text", textContent: "No pull requests yet. Promote a plugin from Customize to create one." }));
+    listEl.appendChild(el("p", { className: "muted-text", textContent: `No pull requests yet for "${state.inspectApp}".` }));
     return;
   }
   for (const pr of prs) {
@@ -548,13 +577,13 @@ async function loadFabricPrs() {
     trialBtn.addEventListener("click", async () => {
       trialBtn.disabled = true;
       trialBtn.textContent = "Trialing…";
-      const tRes = await fetch(`/_fabric/pull-requests/${pr.id}/trial`, { method: "POST" });
+      const tRes = await fetch(`${base}/pull-requests/${pr.id}/trial`, { method: "POST" });
       const tData = await tRes.json();
       trialBox.hidden = false;
       trialBox.textContent = JSON.stringify(tData, null, 2);
       trialBtn.disabled = false;
       trialBtn.textContent = "Re-run Facet Trial";
-      logTrace(`PR #${pr.id} trial: ok=${tData.ok}`, tData.ok ? "ok" : "deny");
+      logTrace(`${state.inspectApp} PR #${pr.id} trial: ok=${tData.ok}`, tData.ok ? "ok" : "deny");
       postHeight();
     });
     listEl.appendChild(
@@ -574,7 +603,7 @@ async function loadFabricPrs() {
 document.getElementById("refresh-prs-btn").addEventListener("click", loadFabricPrs);
 
 async function loadFabricData() {
-  const res = await fetch("/_fabric/data/live");
+  const res = await fetch(`${fabricBaseFor(state.inspectApp)}/data/live`);
   document.getElementById("fabric-data-body").textContent = JSON.stringify(await res.json(), null, 2);
 }
 
@@ -587,7 +616,8 @@ document.getElementById("fabric-inbox-form").addEventListener("submit", async (e
   input.value = "";
   const log = document.getElementById("fabric-inbox-log");
   log.appendChild(el("div", { className: "msg", textContent: `You: ${q}` }));
-  const url = inboxConv ? `/_fabric/inbox/${inboxConv}` : "/_fabric/inbox";
+  const base = fabricBaseFor(state.inspectApp);
+  const url = inboxConv ? `${base}/inbox/${inboxConv}` : `${base}/inbox`;
   const res = await fetch(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: q });
   const conv = res.headers.get("X-Fabric-Conversation");
   if (conv) inboxConv = conv;
@@ -595,15 +625,62 @@ document.getElementById("fabric-inbox-form").addEventListener("submit", async (e
   postHeight();
 });
 
+function renderAppsGallery() {
+  const gallery = document.getElementById("apps-gallery");
+  const select = document.getElementById("fabric-app-select");
+  clearNode(gallery);
+  clearNode(select);
+
+  for (const app of state.apps) {
+    select.appendChild(el("option", { value: app.id, textContent: `${app.title} (v${app.version})` }));
+    if (app.id === "workbench") continue;
+    const inspectBtn = el("button", { type: "button", textContent: "Inspect / PR" });
+    inspectBtn.addEventListener("click", () => {
+      openInspectorFor(app.id);
+      fabricDrawer.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    const links = [
+      el("a", { href: app.url, textContent: "Open app" }),
+      el("a", { href: app.fabricUrl, target: "_blank", rel: "noopener", textContent: "/_fabric" }),
+      inspectBtn,
+    ];
+    if (app.serverRoute) {
+      links.push(el("a", { href: app.serverRoute, textContent: "Server route" }));
+    }
+    gallery.appendChild(
+      el("article", { className: "app-card" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("h3", { textContent: app.title }),
+          el("span", { className: "pill", textContent: app.hasServerPlugin ? `v${app.version} · server facet` : `v${app.version}` }),
+        ]),
+        el("p", { textContent: app.description || `EWA demo app "${app.id}" served from Fabric Boot.` }),
+        el("div", { className: "app-card-links" }, links),
+      ]),
+    );
+  }
+  select.value = state.inspectApp;
+}
+
 // Boot live app
 async function boot() {
-  const res = await fetch("/app/manifest");
-  const data = await res.json();
+  const [manifestRes, appsRes] = await Promise.all([
+    fetch("/app/manifest"),
+    fetch("/api/apps"),
+  ]);
+  const data = await manifestRes.json();
+  const appsData = await appsRes.json();
   state.version = data.version;
   state.linkedPlugins = data.plugins || [];
   state.samples = data.samples || [];
+  state.apps = appsData.apps || [];
   document.getElementById("version-badge").textContent = `v${state.version}`;
   if (state.samples[0]) editorEl.value = state.samples[0].source;
+  renderAppsGallery();
+
+  const inspectParam = params.get("inspect");
+  if (inspectParam && state.apps.some((a) => a.id === inspectParam)) {
+    openInspectorFor(inspectParam);
+  }
 
   for (const p of state.linkedPlugins) {
     const fileRes = await fetch(`/app/plugins/${p.path.split("/").pop()}`);

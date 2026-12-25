@@ -1,0 +1,12 @@
+{
+  "services": [
+    "llm"
+  ],
+  "hooks": [
+    "llm:chunk",
+    "llm:complete",
+    "llm:models",
+    "llm:providers",
+    "llm:stream"
+  ]
+}

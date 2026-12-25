@@ -13,6 +13,7 @@ export interface PluginManifest {
   name: string;
   description?: string;
   version?: string;
+  runs?: string;
   permissions: string[];
   slots?: string[];
   places?: Record<string, { at: string; put: string }>;
@@ -208,7 +209,8 @@ function extractBalancedObject(source: string, openIdx: number): string | null {
 }
 
 // Statically parses `export const manifest = { ... };` without running code.
-// Accepts strict JSON objects or JS object literals with simple unquoted keys.
+// Accepts strict JSON, relaxed JS object literals, and falls back to safe
+// top-level property extraction for rich EWA manifests containing helper expressions.
 export function parsePluginManifest(source: string): { ok: true; manifest: PluginManifest } | { ok: false; error: string } {
   const match = source.match(/export\s+const\s+manifest\s*=\s*\{/);
   if (!match || match.index === undefined) {
@@ -220,54 +222,73 @@ export function parsePluginManifest(source: string): { ok: true; manifest: Plugi
     return { ok: false, error: "Manifest object literal is unterminated." };
   }
 
-  let parsed: unknown;
+  let parsed: Record<string, unknown> | null = null;
   try {
-    parsed = JSON.parse(rawObj);
+    const res = JSON.parse(rawObj);
+    if (res && typeof res === "object" && !Array.isArray(res)) parsed = res as Record<string, unknown>;
   } catch {
-    // Normalize simple unquoted keys and trailing commas for readable JS literals.
     const normalized = rawObj
       .replace(/\/\/[^\n]*/g, "")
       .replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g, '$1"$2":')
       .replace(/,\s*([}\]])/g, "$1");
     try {
-      parsed = JSON.parse(normalized);
-    } catch (err) {
-      return {
-        ok: false,
-        error: `Manifest must be static JSON-compatible data: ${err instanceof Error ? err.message : String(err)}`,
-      };
+      const res = JSON.parse(normalized);
+      if (res && typeof res === "object" && !Array.isArray(res)) parsed = res as Record<string, unknown>;
+    } catch {
+      parsed = null;
     }
   }
 
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ok: false, error: "Manifest must be an object." };
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (typeof obj.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,40}$/.test(obj.id)) {
-    return { ok: false, error: "Manifest `id` must match /^[a-z0-9][a-z0-9-]{0,40}$/." };
-  }
-  if (typeof obj.name !== "string" || !obj.name.trim()) {
-    return { ok: false, error: "Manifest `name` must be a non-empty string." };
-  }
-  if (!Array.isArray(obj.permissions) || !obj.permissions.every((p) => typeof p === "string")) {
-    return { ok: false, error: "Manifest `permissions` must be an array of strings." };
+  if (parsed) {
+    if (typeof parsed.id !== "string" || !/^[a-z0-9][a-z0-9-]{0,40}$/.test(parsed.id)) {
+      return { ok: false, error: "Manifest `id` must match /^[a-z0-9][a-z0-9-]{0,40}$/." };
+    }
+    if (typeof parsed.name !== "string" || !parsed.name.trim()) {
+      return { ok: false, error: "Manifest `name` must be a non-empty string." };
+    }
+    if (!Array.isArray(parsed.permissions) || !parsed.permissions.every((p) => typeof p === "string")) {
+      return { ok: false, error: "Manifest `permissions` must be an array of strings." };
+    }
+
+    const manifest: PluginManifest = {
+      id: parsed.id,
+      name: parsed.name.trim(),
+      permissions: parsed.permissions as string[],
+    };
+    if (typeof parsed.description === "string") manifest.description = parsed.description;
+    if (typeof parsed.version === "string") manifest.version = parsed.version;
+    if (typeof parsed.runs === "string") manifest.runs = parsed.runs;
+    if (Array.isArray(parsed.slots) && parsed.slots.every((s) => typeof s === "string")) {
+      manifest.slots = parsed.slots as string[];
+    }
+    if (parsed.places && typeof parsed.places === "object" && !Array.isArray(parsed.places)) {
+      manifest.places = parsed.places as Record<string, { at: string; put: string }>;
+    }
+    return { ok: true, manifest };
   }
 
+  // Fallback extraction for real EWA plugins with JS expressions inside collections/settings/etc.
+  const idMatch = rawObj.match(/\bid\s*:\s*["']([a-z0-9][a-z0-9-]{0,40})["']/);
+  const nameMatch = rawObj.match(/\bname\s*:\s*["']([^"']+)["']/);
+  if (!idMatch || !nameMatch) {
+    return { ok: false, error: "Manifest must define string `id` and `name` fields." };
+  }
+  const descMatch = rawObj.match(/\bdescription\s*:\s*["']([^"']+)["']/);
+  const verMatch = rawObj.match(/\bversion\s*:\s*["']([^"']+)["']/);
+  const runsMatch = rawObj.match(/\bruns\s*:\s*["']([^"']+)["']/);
+  const permMatch = rawObj.match(/\bpermissions\s*:\s*\[([^\]]*)\]/);
+  const permissions = permMatch
+    ? [...permMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1])
+    : [];
   const manifest: PluginManifest = {
-    id: obj.id,
-    name: obj.name.trim(),
-    permissions: obj.permissions as string[],
+    id: idMatch[1],
+    name: nameMatch[1].trim(),
+    permissions,
   };
-  if (typeof obj.description === "string") manifest.description = obj.description;
-  if (typeof obj.version === "string") manifest.version = obj.version;
-  if (Array.isArray(obj.slots) && obj.slots.every((s) => typeof s === "string")) {
-    manifest.slots = obj.slots as string[];
-  }
-  if (obj.places && typeof obj.places === "object" && !Array.isArray(obj.places)) {
-    manifest.places = obj.places as Record<string, { at: string; put: string }>;
-  }
-
+  if (descMatch) manifest.description = descMatch[1];
+  if (verMatch) manifest.version = verMatch[1];
+  if (runsMatch) manifest.runs = runsMatch[1];
   return { ok: true, manifest };
 }
 

@@ -1,4 +1,4 @@
-import { Boot, type BootEnv } from "./boot.ts";
+import { Boot, type BootEnv, isValidAppId } from "./boot.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
 
 export { Boot };
@@ -16,8 +16,15 @@ const BASE_HEADERS: Record<string, string> = {
   "Referrer-Policy": "strict-origin-when-cross-origin",
 };
 
-const HTML_CSP =
+const WORKBENCH_CSP =
   "default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
+
+// Mirrors ExtensibleWebApps/public/_headers while allowing framing from aifoc.us and localhost.
+const EWA_DEMO_CSP =
+  "script-src 'self' blob: 'inline-speculation-rules' https://static.cloudflareinsights.com; object-src 'none'; base-uri 'self'; frame-src 'self' http://localhost:* http://*.localhost:* http://127.0.0.1:* https://localhost:* https://*.localhost:* https://127.0.0.1:*; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*; form-action 'self'; require-trusted-types-for 'script'; trusted-types platform default mermaid dompurify";
+
+const EWA_PERMISSIONS_POLICY =
+  "accelerometer=(), autoplay=(self), bluetooth=(), camera=(), clipboard-write=(self), display-capture=(), fullscreen=(self), gamepad=(self), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(self), midi=(), payment=(), publickey-credentials-create=(self), publickey-credentials-get=(self), screen-wake-lock=(self), serial=(), usb=(), web-share=(self), xr-spatial-tracking=()";
 
 function senderPrefix(request: Request): string {
   const ip = request.headers.get("cf-connecting-ip") ?? "local";
@@ -25,7 +32,7 @@ function senderPrefix(request: Request): string {
 }
 
 function getBoot(env: Env): DurableObjectStub<Boot> {
-  return env.BOOT.get(env.BOOT.idFromName("main"));
+  return env.BOOT.get(env.BOOT.idFromName("main-v2"));
 }
 
 function jsonRes(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
@@ -40,6 +47,18 @@ function textRes(body: string, status = 200, extra: Record<string, string> = {})
     status,
     headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...BASE_HEADERS, ...extra },
   });
+}
+
+function contentTypeForPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+  if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+  if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+  if (lower.endsWith(".webmanifest")) return "application/manifest+json; charset=utf-8";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".md")) return "text/markdown; charset=utf-8";
+  return "text/plain; charset=utf-8";
 }
 
 async function readTextCapped(body: ReadableStream<Uint8Array> | null, maxBytes: number): Promise<string | null> {
@@ -88,96 +107,309 @@ function isOwnerAuthorized(request: Request, env: Env): { ok: boolean; author: s
   return { ok: false, author: "" };
 }
 
-function buildHelp(origin: string, version: number): string {
-  return [
-    "This is fabric-ewa: a hybrid runtime combining Steve Krouse's Fabric HTTP protocol",
-    "(Boot DO, Dynamic Workers, cloned SQLite facets) with Extensible Web Apps",
-    "(capability-gated browser Web Worker plugins).",
-    "",
-    `Live version ${version}:`,
-    `- Source map: ${origin}/_fabric/source/${version}`,
-    `- Any file:   ${origin}/_fabric/source/live/<path>`,
-    `- Shared data: ${origin}/_fabric/data/${version}`,
-    `- App plugins: ${origin}/app/manifest`,
-    `- Fork guide:  ${origin}/_fabric/fork`,
-    "",
-    `To submit a change (no account required), POST prose or JSON to ${origin}/_fabric/pull-requests:`,
-    `{"note": "Add a plugin", "base": ${version}, "changes": [{"path": "client/plugins/my-plugin.js", "new": "..."}]}`,
-    `Then test any queued patch PR on a cloned Dynamic Worker facet via POST ${origin}/_fabric/pull-requests/:id/trial.`,
-    "",
-    `To ask a question (no account required), POST plain text to ${origin}/_fabric/inbox.`,
-    `Owner-only direct editing MCP: POST ${origin}/_fabric/mcp.`,
-  ].join("\n");
+function fabricPrefix(appId: string): string {
+  return appId === "workbench" ? "/_fabric" : `/demos/${appId}/_fabric`;
 }
 
-function renderForkPage(origin: string, version: number): string {
+function buildHelp(origin: string, appId: string, version: number): string {
+  const prefix = fabricPrefix(appId);
+  const lines = [
+    `This is "${appId}" hosted on fabric-ewa (Fabric Boot DO + Extensible Web Apps).`,
+    "",
+    `Live version ${version}:`,
+    `- Source map: ${origin}${prefix}/source/${version}`,
+    `- Any file:   ${origin}${prefix}/source/live/<path>`,
+    `- Shared data: ${origin}${prefix}/data/${version}`,
+    `- All apps:   ${origin}/api/apps`,
+    `- Fork guide: ${origin}${prefix}/fork`,
+  ];
+  if (appId === "survey") {
+    lines.push(`- Live server-plugin route (Dynamic Worker facet): ${origin}/demos/survey/answer?survey=demo`);
+  }
+  lines.push(
+    "",
+    `To propose a change (no account required), POST prose or JSON to ${origin}${prefix}/pull-requests:`,
+    `{"note": "Describe change", "base": ${version}, "changes": [{"path": "...", "old": "...", "new": "..."}]}`,
+    `To trial a PR safely (cloned Dynamic Worker facet for server plugins + static checks), POST ${origin}${prefix}/pull-requests/:id/trial.`,
+    "",
+    `To ask a question (no account required), POST plain text to ${origin}${prefix}/inbox.`,
+    `Owner-only direct editing MCP: POST ${origin}${prefix}/mcp.`,
+  );
+  return lines.join("\n");
+}
+
+function renderForkPage(origin: string, appId: string, version: number): string {
+  const prefix = fabricPrefix(appId);
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Fork fabric-ewa</title>
-  <link rel="fabric" href="/_fabric">
+  <title>Fork ${appId} — fabric-ewa</title>
+  <link rel="fabric" href="${prefix}">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <main class="shell">
-    <p><a href="/">← Back to fabric-ewa</a></p>
-    <h1>Fork this hybrid Fabric × EWA app</h1>
-    <p class="subtitle">Clone the repo to run your own Boot Durable Object, Dynamic Worker, and browser plugin host locally or on Cloudflare Workers.</p>
+    <p><a href="${appId === "workbench" ? "/" : `/demos/${appId}/`}">← Back to ${appId}</a></p>
+    <h1>Fork "${appId}" (v${version})</h1>
+    <p class="subtitle">Inspect this app's SHA-256 content-addressed source tree, run your own copy of fabric-ewa, or submit a PR back over HTTP.</p>
     <section class="panel">
       <h2>1. Inspect version ${version}</h2>
-      <pre><code>curl -sS -H "Accept: application/json" ${origin}/_fabric
-curl -sS ${origin}/_fabric/source/${version}
-curl -sS ${origin}/_fabric/data/${version}</code></pre>
+      <pre><code>curl -sS -H "Accept: application/json" ${origin}${prefix}
+curl -sS ${origin}${prefix}/source/${version}
+curl -sS ${origin}${prefix}/data/${version}</code></pre>
     </section>
     <section class="panel">
       <h2>2. Run locally</h2>
       <pre><code>git clone https://github.com/PaulKinlan/fabric-ewa.git
 cd fabric-ewa && npm install && npm run dev</code></pre>
     </section>
-    <section class="panel">
-      <h2>3. Trial a PR on a cloned Dynamic Worker facet</h2>
-      <pre><code>curl -sS -X POST ${origin}/_fabric/pull-requests/1/trial</code></pre>
-    </section>
   </main>
 </body>
 </html>`;
 }
 
+function injectFabricIntoHtml(html: string, appId: string): string {
+  const prefix = fabricPrefix(appId);
+  const tags = `  <link rel="fabric" href="${prefix}">\n  <script type="module" src="/fabric-embed.js"></script>\n`;
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `${tags}</head>`);
+  }
+  return `${tags}${html}`;
+}
+
+async function handleFabricRoute(
+  appId: string,
+  subPath: string,
+  request: Request,
+  env: Env,
+  boot: DurableObjectStub<Boot>,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const { origin } = url;
+  const method = request.method.toUpperCase();
+  const prefix = fabricPrefix(appId);
+
+  if (!isValidAppId(appId)) {
+    return jsonRes({ error: `Unknown app: ${appId}` }, 404);
+  }
+
+  // GET /_fabric
+  if ((subPath === "" || subPath === "/") && method === "GET") {
+    const live = await boot.getLiveVersion(appId);
+    const help = buildHelp(origin, appId, live.id);
+    const wantsJson = url.searchParams.get("format") === "json" || /\bjson\b/i.test(request.headers.get("accept") ?? "");
+    if (wantsJson) {
+      return jsonRes(
+        {
+          app: appId,
+          version: String(live.id),
+          source: `${prefix}/source/${live.id}`,
+          data: `${prefix}/data/${live.id}`,
+          fork: `${prefix}/fork`,
+          pullRequests: `${prefix}/pull-requests`,
+          inbox: `${prefix}/inbox`,
+          mcp: `${prefix}/mcp`,
+          help,
+        },
+        200,
+        { Vary: "Accept" },
+      );
+    }
+    return textRes(help, 200, { Vary: "Accept" });
+  }
+
+  if (subPath === "/versions" && method === "GET") {
+    const owner = isOwnerAuthorized(request, env);
+    return jsonRes(await boot.listVersions(appId, owner.ok));
+  }
+
+  if (subPath === "/fork" && method === "GET") {
+    const live = await boot.getLiveVersion(appId);
+    return new Response(renderForkPage(origin, appId, live.id), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Link": `<${prefix}>; rel="fabric"`,
+        "Content-Security-Policy": WORKBENCH_CSP,
+        ...BASE_HEADERS,
+      },
+    });
+  }
+
+  const sourceMatch = subPath.match(/^\/source\/([^/]+)(?:\/(.+))?$/);
+  if (sourceMatch && method === "GET") {
+    const rawV = sourceMatch[1];
+    const vArg: number | "live" = rawV === "live" ? "live" : Number(rawV);
+    if (vArg !== "live" && (!Number.isInteger(vArg) || vArg < 1)) {
+      return jsonRes({ error: "Invalid version identifier." }, 400);
+    }
+    if (!sourceMatch[2]) {
+      const manifest = await boot.getSourceManifest(appId, vArg);
+      return manifest ? jsonRes(manifest.files) : jsonRes({ error: "Version not found." }, 404);
+    }
+    let decoded: string;
+    try {
+      decoded = sourceMatch[2].split("/").map(decodeURIComponent).join("/");
+    } catch {
+      return jsonRes({ error: "Invalid encoding." }, 400);
+    }
+    const safe = sanitizeRepoPath(decoded);
+    if (!safe) return jsonRes({ error: "Invalid path." }, 400);
+    const file = await boot.getSourceFile(appId, vArg, safe);
+    if (!file) return jsonRes({ error: "File not found." }, 404);
+    return new Response(file.body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "ETag": `"${file.hash}"`,
+        "X-Fabric-Version": String(file.version),
+        "Cache-Control": vArg === "live" ? "no-cache" : "public, max-age=31536000, immutable",
+        ...BASE_HEADERS,
+      },
+    });
+  }
+
+  const dataMatch = subPath.match(/^\/data\/([^/]+)$/);
+  if (dataMatch && method === "GET") {
+    const rawV = dataMatch[1];
+    const vArg: number | "live" = rawV === "live" ? "live" : Number(rawV);
+    if (vArg !== "live" && (!Number.isInteger(vArg) || vArg < 1)) {
+      return jsonRes({ error: "Invalid version identifier." }, 400);
+    }
+    const exported = await boot.getPublicData(appId, vArg);
+    return exported ? jsonRes(exported) : jsonRes({ error: "Version not found." }, 404);
+  }
+
+  if (subPath === "/pull-requests") {
+    if (method === "GET") {
+      return jsonRes({ app: appId, pullRequests: await boot.listPullRequests(appId) });
+    }
+    if (method === "POST") {
+      const raw = await readTextCapped(request.body, MAX_PR_BYTES);
+      if (raw === null) return jsonRes({ error: "Payload exceeds 256 KB." }, 413);
+      const live = await boot.getLiveVersion(appId);
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const maybe = JSON.parse(raw);
+        if (maybe && typeof maybe === "object" && !Array.isArray(maybe)) parsed = maybe as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+      const base = parsed && typeof parsed.base === "number" && Number.isInteger(parsed.base) ? parsed.base : live.id;
+      const note = parsed && typeof parsed.note === "string" ? parsed.note : raw;
+      const changes = parsed && Array.isArray(parsed.changes) ? parsed.changes : undefined;
+      const res = await boot.createPullRequest(appId, { base, note, changes, senderKey: senderPrefix(request) });
+      return jsonRes(res, res.status);
+    }
+  }
+
+  const trialMatch = subPath.match(/^\/pull-requests\/(\d+)\/trial$/);
+  if (trialMatch && method === "POST") {
+    const res = await boot.trialPullRequest(appId, Number(trialMatch[1]), senderPrefix(request));
+    return jsonRes(res, res.status);
+  }
+
+  if (subPath === "/inbox" && method === "POST") {
+    const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
+    if (raw === null) return textRes("Question exceeds 20 KB.", 413);
+    const res = await boot.postInbox(appId, { body: raw, senderKey: senderPrefix(request) });
+    if (!res.ok || !res.conversation) return textRes(res.error ?? "Rejected", res.status);
+    return textRes(`${res.reply}\n\n---\nThread: ${origin}${prefix}/inbox/${res.conversation}`, 200, {
+      "X-Fabric-Conversation": res.conversation,
+    });
+  }
+
+  const threadMatch = subPath.match(/^\/inbox\/([a-f0-9]{16,64})$/);
+  if (threadMatch) {
+    const conversation = threadMatch[1];
+    if (method === "GET") {
+      const msgs = await boot.getInboxThread(appId, conversation);
+      if (!msgs) return jsonRes({ error: "No such conversation." }, 404);
+      if (/\bjson\b/i.test(request.headers.get("accept") ?? "")) return jsonRes({ conversation, messages: msgs });
+      return textRes(msgs.map((m) => `[${m.author}] ${new Date(m.at).toISOString()}\n${m.body}`).join("\n\n---\n\n"));
+    }
+    if (method === "POST") {
+      const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
+      if (raw === null) return textRes("Question exceeds 20 KB.", 413);
+      const res = await boot.postInbox(appId, { conversation, body: raw, senderKey: senderPrefix(request) });
+      if (!res.ok) return textRes(res.error ?? "Rejected", res.status);
+      return textRes(res.reply ?? "", 200, { "X-Fabric-Conversation": conversation });
+    }
+  }
+
+  if (subPath === "/source" && method === "POST") {
+    const owner = isOwnerAuthorized(request, env);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required. Set ADMIN_TOKEN secret or run locally via wrangler dev." }, 403);
+    const payload = (await request.json()) as { base?: number; note?: string; files?: Record<string, string>; changes?: unknown[] };
+    const live = await boot.getLiveVersion(appId);
+    const res = await boot.publishVersion(appId, {
+      base: typeof payload.base === "number" ? payload.base : live.id,
+      note: typeof payload.note === "string" ? payload.note : "",
+      author: owner.author,
+      files: payload.files,
+      changes: payload.changes,
+    });
+    return jsonRes(res, res.status);
+  }
+
+  if (subPath === "/undo" && method === "POST") {
+    const owner = isOwnerAuthorized(request, env);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required." }, 403);
+    const payload = (await request.json()) as { version?: number };
+    const res = await boot.undoVersion(appId, Number(payload.version), owner.author);
+    return jsonRes(res, res.status);
+  }
+
+  if (subPath === "/mcp" && method === "POST") {
+    const owner = isOwnerAuthorized(request, env);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required for MCP." }, 403);
+    const payload = (await request.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
+    return jsonRes(await boot.handleMcp(appId, payload, owner.author));
+  }
+
+  return jsonRes({ error: "Not found" }, 404);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const { pathname, origin } = url;
+    const { pathname } = url;
     const method = request.method.toUpperCase();
     const boot = getBoot(env);
 
-    // HTML shell
+    // 1. Root workbench HTML
     if ((pathname === "/" || pathname === "/index.html") && (method === "GET" || method === "HEAD")) {
       const asset = await env.ASSETS.fetch(request);
       if (!asset.ok) return asset;
       const headers = new Headers(asset.headers);
       headers.set("Content-Type", "text/html; charset=utf-8");
       headers.set("Link", '</_fabric>; rel="fabric"');
-      headers.set("Content-Security-Policy", HTML_CSP);
+      headers.set("Content-Security-Policy", WORKBENCH_CSP);
       headers.set("X-Content-Type-Options", "nosniff");
       headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
       return new Response(asset.body, { status: asset.status, headers });
     }
 
-    // Dynamic Worker live API routes
+    // 2. App directory API
+    if (pathname === "/api/apps" && method === "GET") {
+      return jsonRes({ apps: await boot.listApps() });
+    }
+
+    // 3. Root workbench Dynamic Worker live API routes
     if (pathname === "/api/items" || /^\/api\/items\/\d+$/.test(pathname)) {
       return boot.forwardToLiveApp(request);
     }
 
-    // Client EWA plugin manifest & versioned plugin source
+    // 4. Root workbench EWA client manifest & plugins
     if (pathname === "/app/manifest" && method === "GET") {
       return jsonRes(await boot.getAppManifest());
     }
     const pluginMatch = pathname.match(/^\/app\/plugins\/([a-z0-9][a-z0-9-]*\.js)$/i);
     if (pluginMatch && method === "GET") {
-      const file = await boot.getSourceFile("live", `client/plugins/${pluginMatch[1]}`);
+      const file = await boot.getSourceFile("workbench", "live", `client/plugins/${pluginMatch[1]}`);
       if (!file) return jsonRes({ error: "Plugin not found." }, 404);
       return new Response(file.body, {
         status: 200,
@@ -190,186 +422,66 @@ export default {
       });
     }
 
-    // Fabric discovery
-    if (pathname === "/_fabric" && method === "GET") {
-      const live = await boot.getLiveVersion();
-      const help = buildHelp(origin, live.id);
-      const wantsJson = url.searchParams.get("format") === "json" || /\bjson\b/i.test(request.headers.get("accept") ?? "");
-      if (wantsJson) {
-        return jsonRes(
-          {
-            version: String(live.id),
-            source: `/_fabric/source/${live.id}`,
-            data: `/_fabric/data/${live.id}`,
-            fork: "/_fabric/fork",
-            pullRequests: "/_fabric/pull-requests",
-            inbox: "/_fabric/inbox",
-            mcp: "/_fabric/mcp",
-            plugins: "/app/manifest",
-            help,
-          },
-          200,
-          { Vary: "Accept" },
-        );
-      }
-      return textRes(help, 200, { Vary: "Accept" });
+    // 5. Root workbench Fabric protocol routes (/_fabric*)
+    if (pathname === "/_fabric" || pathname.startsWith("/_fabric/")) {
+      const subPath = pathname.slice("/_fabric".length);
+      return handleFabricRoute("workbench", subPath, request, env, boot);
     }
 
-    if (pathname === "/_fabric/versions" && method === "GET") {
-      const owner = isOwnerAuthorized(request, env);
-      return jsonRes(await boot.listVersions(owner.ok));
+    // 6. Per-app Fabric routes for the 13 EWA demos (/demos/<app>/_fabric*)
+    const demoFabricMatch = pathname.match(/^\/demos\/([a-z0-9-]+)\/_fabric(\/.*)?$/);
+    if (demoFabricMatch) {
+      return handleFabricRoute(demoFabricMatch[1], demoFabricMatch[2] ?? "", request, env, boot);
     }
 
-    if (pathname === "/_fabric/fork" && method === "GET") {
-      const live = await boot.getLiveVersion();
-      return new Response(renderForkPage(origin, live.id), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Link": '</_fabric>; rel="fabric"',
-          "Content-Security-Policy": HTML_CSP,
-          ...BASE_HEADERS,
-        },
+    // 7. Option C live server-plugin route for survey (collect.js in Dynamic Worker facet)
+    if (pathname === "/demos/survey/answer" && (method === "GET" || method === "POST")) {
+      const innerUrl = new URL(`/answer${url.search}`, "https://fabric-app");
+      const innerReq = new Request(innerUrl.href, {
+        method,
+        headers: request.headers,
+        body: method === "POST" ? request.body : undefined,
       });
+      return boot.forwardToEwaServerPlugin("survey", "collect.js", innerReq);
     }
 
-    // Content-addressed source read
-    const sourceMatch = pathname.match(/^\/_fabric\/source\/([^/]+)(?:\/(.+))?$/);
-    if (sourceMatch && method === "GET") {
-      const rawV = sourceMatch[1];
-      const vArg: number | "live" = rawV === "live" ? "live" : Number(rawV);
-      if (vArg !== "live" && (!Number.isInteger(vArg) || vArg < 1)) {
-        return jsonRes({ error: "Invalid version identifier." }, 400);
+    // 8. Live versioned EWA demo files (/demos/<app>/...)
+    const demoMatch = pathname.match(/^\/demos\/([a-z0-9-]+)(?:\/(.*))?$/);
+    if (demoMatch && (method === "GET" || method === "HEAD")) {
+      const appId = demoMatch[1];
+      if (!isValidAppId(appId) || appId === "workbench") {
+        return jsonRes({ error: `Unknown demo app: ${appId}` }, 404);
       }
-      if (!sourceMatch[2]) {
-        const manifest = await boot.getSourceManifest(vArg);
-        return manifest ? jsonRes(manifest.files) : jsonRes({ error: "Version not found." }, 404);
+      const rawSub = demoMatch[2] ?? "";
+      // Redirect /demos/<app> -> /demos/<app>/ so relative plugin paths resolve properly
+      if (!pathname.endsWith("/") && rawSub === "") {
+        return Response.redirect(`${url.origin}${pathname}/${url.search}`, 302);
       }
-      let decoded: string;
-      try {
-        decoded = sourceMatch[2].split("/").map(decodeURIComponent).join("/");
-      } catch {
-        return jsonRes({ error: "Invalid encoding." }, 400);
+
+      const filePath = rawSub === "" || rawSub === "app" ? "app.html" : rawSub;
+      const safe = sanitizeRepoPath(filePath);
+      if (!safe) return jsonRes({ error: "Invalid file path." }, 400);
+
+      const file = await boot.getSourceFile(appId, "live", safe);
+      if (!file) {
+        return env.ASSETS.fetch(request);
       }
-      const safe = sanitizeRepoPath(decoded);
-      if (!safe) return jsonRes({ error: "Invalid path." }, 400);
-      const file = await boot.getSourceFile(vArg, safe);
-      if (!file) return jsonRes({ error: "File not found." }, 404);
-      return new Response(file.body, {
-        status: 200,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "ETag": `"${file.hash}"`,
-          "X-Fabric-Version": String(file.version),
-          "Cache-Control": vArg === "live" ? "no-cache" : "public, max-age=31536000, immutable",
-          ...BASE_HEADERS,
-        },
-      });
-    }
 
-    // Data export
-    const dataMatch = pathname.match(/^\/_fabric\/data\/([^/]+)$/);
-    if (dataMatch && method === "GET") {
-      const rawV = dataMatch[1];
-      const vArg: number | "live" = rawV === "live" ? "live" : Number(rawV);
-      if (vArg !== "live" && (!Number.isInteger(vArg) || vArg < 1)) {
-        return jsonRes({ error: "Invalid version identifier." }, 400);
+      const isAppHtml = safe === "app.html";
+      const body = isAppHtml ? injectFabricIntoHtml(file.body, appId) : file.body;
+      const headers: Record<string, string> = {
+        "Content-Type": contentTypeForPath(safe),
+        "ETag": `"${file.hash}"`,
+        "X-Fabric-Version": String(file.version),
+        "Cache-Control": "no-cache",
+        ...BASE_HEADERS,
+      };
+      if (isAppHtml) {
+        headers["Link"] = `</demos/${appId}/_fabric>; rel="fabric"`;
+        headers["Content-Security-Policy"] = EWA_DEMO_CSP;
+        headers["Permissions-Policy"] = EWA_PERMISSIONS_POLICY;
       }
-      const exported = await boot.getPublicData(vArg);
-      return exported ? jsonRes(exported) : jsonRes({ error: "Version not found." }, 404);
-    }
-
-    // Pull requests & cloned-facet trials
-    if (pathname === "/_fabric/pull-requests") {
-      if (method === "GET") {
-        return jsonRes({ pullRequests: await boot.listPullRequests() });
-      }
-      if (method === "POST") {
-        const raw = await readTextCapped(request.body, MAX_PR_BYTES);
-        if (raw === null) return jsonRes({ error: "Payload exceeds 256 KB." }, 413);
-        const live = await boot.getLiveVersion();
-        let parsed: Record<string, unknown> | null = null;
-        try {
-          const maybe = JSON.parse(raw);
-          if (maybe && typeof maybe === "object" && !Array.isArray(maybe)) parsed = maybe as Record<string, unknown>;
-        } catch {
-          parsed = null;
-        }
-        const base = parsed && typeof parsed.base === "number" && Number.isInteger(parsed.base) ? parsed.base : live.id;
-        const note = parsed && typeof parsed.note === "string" ? parsed.note : raw;
-        const changes = parsed && Array.isArray(parsed.changes) ? parsed.changes : undefined;
-        const res = await boot.createPullRequest({ base, note, changes, senderKey: senderPrefix(request) });
-        return jsonRes(res, res.status);
-      }
-    }
-
-    const trialMatch = pathname.match(/^\/_fabric\/pull-requests\/(\d+)\/trial$/);
-    if (trialMatch && method === "POST") {
-      const res = await boot.trialPullRequest(Number(trialMatch[1]), senderPrefix(request));
-      return jsonRes(res, res.status);
-    }
-
-    // Agent inbox
-    if (pathname === "/_fabric/inbox" && method === "POST") {
-      const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
-      if (raw === null) return textRes("Question exceeds 20 KB.", 413);
-      const res = await boot.postInbox({ body: raw, senderKey: senderPrefix(request) });
-      if (!res.ok || !res.conversation) return textRes(res.error ?? "Rejected", res.status);
-      return textRes(`${res.reply}\n\n---\nThread: ${origin}/_fabric/inbox/${res.conversation}`, 200, {
-        "X-Fabric-Conversation": res.conversation,
-      });
-    }
-    const threadMatch = pathname.match(/^\/_fabric\/inbox\/([a-f0-9]{16,64})$/);
-    if (threadMatch) {
-      const conversation = threadMatch[1];
-      if (method === "GET") {
-        const msgs = await boot.getInboxThread(conversation);
-        if (!msgs) return jsonRes({ error: "No such conversation." }, 404);
-        if (/\bjson\b/i.test(request.headers.get("accept") ?? "")) return jsonRes({ conversation, messages: msgs });
-        return textRes(msgs.map((m) => `[${m.author}] ${new Date(m.at).toISOString()}\n${m.body}`).join("\n\n---\n\n"));
-      }
-      if (method === "POST") {
-        const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
-        if (raw === null) return textRes("Question exceeds 20 KB.", 413);
-        const res = await boot.postInbox({ conversation, body: raw, senderKey: senderPrefix(request) });
-        if (!res.ok) return textRes(res.error ?? "Rejected", res.status);
-        return textRes(res.reply ?? "", 200, { "X-Fabric-Conversation": conversation });
-      }
-    }
-
-    // Owner-gated publish / undo / MCP
-    if (pathname === "/_fabric/source" && method === "POST") {
-      const owner = isOwnerAuthorized(request, env);
-      if (!owner.ok) return jsonRes({ error: "Owner authentication required. Set ADMIN_TOKEN secret or run locally via wrangler dev." }, 403);
-      const payload = (await request.json()) as { base?: number; note?: string; files?: Record<string, string>; changes?: unknown[] };
-      const live = await boot.getLiveVersion();
-      const res = await boot.publishVersion({
-        base: typeof payload.base === "number" ? payload.base : live.id,
-        note: typeof payload.note === "string" ? payload.note : "",
-        author: owner.author,
-        files: payload.files,
-        changes: payload.changes,
-      });
-      return jsonRes(res, res.status);
-    }
-
-    if (pathname === "/_fabric/undo" && method === "POST") {
-      const owner = isOwnerAuthorized(request, env);
-      if (!owner.ok) return jsonRes({ error: "Owner authentication required." }, 403);
-      const payload = (await request.json()) as { version?: number };
-      const res = await boot.undoVersion(Number(payload.version), owner.author);
-      return jsonRes(res, res.status);
-    }
-
-    if (pathname === "/_fabric/mcp" && method === "POST") {
-      const owner = isOwnerAuthorized(request, env);
-      if (!owner.ok) return jsonRes({ error: "Owner authentication required for /_fabric/mcp." }, 403);
-      const payload = (await request.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
-      return jsonRes(await boot.handleMcp(payload, owner.author));
-    }
-
-    if (pathname.startsWith("/_fabric/")) {
-      return jsonRes({ error: "Not found" }, 404);
+      return new Response(method === "HEAD" ? null : body, { status: 200, headers });
     }
 
     return env.ASSETS.fetch(request);

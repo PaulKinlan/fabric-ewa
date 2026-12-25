@@ -1,0 +1,13 @@
+{
+  "services": [
+    "debug"
+  ],
+  "hooks": [
+    "bench:ping"
+  ],
+  "commands": [
+    "bench",
+    "counts",
+    "reload-test"
+  ]
+}

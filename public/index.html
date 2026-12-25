@@ -82,7 +82,13 @@
     <section id="fabric-drawer" class="drawer" hidden>
       <div class="drawer-head">
         <h2>Fabric Inspector (Server Versions &amp; Cloned-Facet Trials)</h2>
-        <button type="button" data-close="fabric-drawer">Close</button>
+        <div class="header-actions">
+          <label class="inline-label">
+            <span class="muted-text">App:</span>
+            <select id="fabric-app-select" aria-label="Select Fabric app to inspect"></select>
+          </label>
+          <button type="button" data-close="fabric-drawer">Close</button>
+        </div>
       </div>
 
       <div class="tabs">
@@ -124,6 +130,14 @@
           <button type="submit" class="primary">Send</button>
         </form>
       </div>
+    </section>
+
+    <section class="gallery-section" aria-labelledby="gallery-heading">
+      <div class="trace-head">
+        <h2 id="gallery-heading">Fabric-Hosted Extensible Web Apps (13 demos + live Survey server plugin)</h2>
+        <span class="muted-text">Each app has its own SQLite version history, SHA-256 manifest, PR queue &amp; <code>/_fabric</code></span>
+      </div>
+      <div id="apps-gallery" class="apps-gallery"></div>
     </section>
   </div>
   <script type="module" src="/ewa-host.js"></script>

@@ -1,0 +1,1 @@
+const c="/account/page.js",a=["create","derive","get","referrer","keep","go","pick","pushState","pushOn","pushOff"],r=()=>Object.fromEntries(a.map(e=>[e,async(...t)=>(await import(c))[e](...t)]));export{r as default};

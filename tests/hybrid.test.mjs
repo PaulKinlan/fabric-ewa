@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
+import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
+import { wrapEwaServerPlugin } from "../src/ewa-server-plugin.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES } from "../src/seed.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -59,7 +61,28 @@ test("sha256Hex returns standard digest", async () => {
   assert.equal(await sha256Hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
 });
 
-test("public/ewa-host.js contains zero unsafe HTML injection sinks", () => {
-  const src = fs.readFileSync(path.join(root, "public/ewa-host.js"), "utf8");
-  assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false);
+test("public/ewa-host.js and public/fabric-embed.js contain zero unsafe HTML injection sinks", () => {
+  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js"]) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8");
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `Unsafe sink in ${rel}`);
+  }
+});
+
+test("all 13 synced EWA demos exist with app.html and survey server plugin wraps cleanly", () => {
+  assert.equal(EWA_DEMO_NAMES.length, 13);
+  for (const slug of EWA_DEMO_NAMES) {
+    const files = EWA_DEMOS_SEED[slug];
+    assert.ok(files, `Missing seed for ${slug}`);
+    assert.ok(typeof files["app.html"] === "string" && files["app.html"].length > 0, `Missing app.html for ${slug}`);
+    for (const [p, body] of Object.entries(files)) {
+      if (!p.endsWith(".js") || !body.includes("export const manifest")) continue;
+      const parsed = parsePluginManifest(body);
+      assert.equal(parsed.ok, true, `Failed parsing manifest in ${slug}/${p}: ${parsed.ok ? "" : parsed.error}`);
+    }
+  }
+  assert.equal(EWA_DEMO_META.survey.hasServerPlugin, true);
+  const wrapped = wrapEwaServerPlugin(EWA_DEMOS_SEED.survey["collect.js"]);
+  assert.equal(wrapped.mainModule, "harness.js");
+  assert.ok(wrapped.modules["harness.js"].includes("export class ServerPluginFacet extends DurableObject"));
+  assert.ok(wrapped.modules["plugin.js"].includes('runs: "server"'));
 });

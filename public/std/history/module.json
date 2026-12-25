@@ -1,0 +1,9 @@
+{
+  "services": [
+    "history"
+  ],
+  "hooks": [
+    "history:changed"
+  ],
+  "starts": "always"
+}

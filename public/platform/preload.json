@@ -1,0 +1,90 @@
+{
+ "kernel": "/assets/browser-qCvhL4ef.js",
+ "runtime": "/assets/runtime-P8UF_rxG.js",
+ "netRuntime": "/assets/net-runtime-P8UF_rxG.js",
+ "agents": [
+  "/assets/file-B8ECTchT.js",
+  "/assets/agent-runner-BaL0wkLl.js"
+ ],
+ "modules": {
+  "account": [
+   "/assets/kernel-account-Dn_u6mw5.js"
+  ],
+  "agents": [
+   "/assets/kernel-agents-uYqDVNIZ.js"
+  ],
+  "audio": [
+   "/assets/kernel-audio-Iy9ppEVE.js"
+  ],
+  "bus": [
+   "/assets/kernel-bus-BNAEiGCD.js"
+  ],
+  "commands": [
+   "/assets/kernel-commands-BWc7ZIHP.js"
+  ],
+  "debug": [
+   "/assets/kernel-debug-DUOvtk3X.js"
+  ],
+  "device-model": [
+   "/assets/kernel-device-model-2ZoDFH-J.js"
+  ],
+  "email": [
+   "/assets/kernel-email-D9I-_HUe.js"
+  ],
+  "folder": [
+   "/assets/kernel-folder-D94QSrIo.js"
+  ],
+  "follow": [
+   "/assets/kernel-follow-BhKb7ylW.js"
+  ],
+  "game": [
+   "/assets/kernel-game-B8mnUoC1.js"
+  ],
+  "launch": [
+   "/assets/kernel-launch-C2cwMgi4.js"
+  ],
+  "llm": [
+   "/assets/kernel-llm-BgyOh7vS.js"
+  ],
+  "maker": [
+   "/assets/kernel-maker-CiQee9zs.js",
+   "/assets/diff-B4P83yRC.js",
+   "/assets/svg-docs-Ci_LGEAj.js",
+   "/assets/agent-runner-CSIwcQvZ.js",
+   "/assets/made-page-CmsL-Ew0.js",
+   "/assets/html-allowed-CScxQYhF.js"
+  ],
+  "notify": [
+   "/assets/kernel-notify-C86YI3z1.js"
+  ],
+  "outside": [
+   "/assets/kernel-outside-CP3F1U2j.js",
+   "/assets/_virtual_tool-index-C3R7JIqY.js"
+  ],
+  "page": [
+   "/assets/kernel-page-MAd3QfQn.js"
+  ],
+  "reflect": [
+   "/assets/kernel-reflect-D2xSFReJ.js"
+  ],
+  "router": [
+   "/assets/kernel-router-BEvsJW8R.js"
+  ],
+  "schedule": [
+   "/assets/kernel-schedule-YeQ-9AuK.js"
+  ],
+  "share": [
+   "/assets/kernel-share-CeILu9Jh.js"
+  ],
+  "sync": [
+   "/assets/kernel-spaces-DhjdqBg_.js",
+   "/assets/made-page-CmsL-Ew0.js"
+  ],
+  "tools": [
+   "/assets/kernel-tools-_7HBWyGi.js"
+  ],
+  "transfer": [
+   "/assets/kernel-transfer-BnazsjKb.js"
+  ]
+ }
+}

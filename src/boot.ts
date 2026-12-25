@@ -1,4 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
+import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "./ewa-demos-seed.ts";
+import { wrapEwaServerPlugin } from "./ewa-server-plugin.ts";
 import { applyChanges, parsePluginManifest, type PluginManifest, sha256Hex } from "./protocol.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
 
@@ -14,15 +16,9 @@ interface FacetsApi {
   abort?(name: string, reason?: Error): void;
 }
 
-export interface VersionRecord {
-  id: number;
-  at: number;
-  note: string;
-  author: string;
-}
-
 export interface PullRequestRecord {
   id: number;
+  appId: string;
   base: number;
   kind: "prose" | "patch" | "source";
   note: string;
@@ -50,17 +46,47 @@ export interface PluginAuditEntry {
 
 export interface TrialReport {
   ok: boolean;
+  appId: string;
   clonedFacet: boolean;
-  facetMode: "cloned" | "fresh";
+  facetMode: "cloned" | "fresh" | "static-only";
   probes: ProbeCheck[];
   pluginAudit: PluginAuditEntry[];
+}
+
+export interface AppSummary {
+  id: string;
+  title: string;
+  description: string;
+  url: string;
+  fabricUrl: string;
+  version: number;
+  hasServerPlugin: boolean;
+  serverRoute?: string;
 }
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
+export function isValidAppId(appId: string): boolean {
+  return appId === "workbench" || Object.hasOwn(EWA_DEMOS_SEED, appId);
+}
+
+function getSeedFilesForApp(appId: string): Record<string, string> | null {
+  if (appId === "workbench") return SEED_FILES;
+  if (Object.hasOwn(EWA_DEMOS_SEED, appId)) return EWA_DEMOS_SEED[appId];
+  return null;
+}
+
+function findServerPlugins(files: Record<string, string>): string[] {
+  return Object.entries(files)
+    .filter(([p, body]) => p.endsWith(".js") && /runs\s*:\s*["']server["']/.test(body))
+    .map(([p]) => p)
+    .sort();
+}
+
 export class Boot extends DurableObject<BootEnv> {
-  private initialized = false;
+  private schemaReady = false;
+  private seededApps = new Set<string>();
 
   private get facets(): FacetsApi {
     return (this.ctx as unknown as { facets: FacetsApi }).facets;
@@ -70,28 +96,31 @@ export class Boot extends DurableObject<BootEnv> {
     return [...this.ctx.storage.sql.exec<T>(query, ...bindings)];
   }
 
-  private async ensureReady(): Promise<void> {
-    if (this.initialized) return;
-
+  private ensureSchema(): void {
+    if (this.schemaReady) return;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS versions (
-        id INTEGER PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        id INTEGER NOT NULL,
         note TEXT NOT NULL,
         author TEXT NOT NULL,
-        at INTEGER NOT NULL
+        at INTEGER NOT NULL,
+        PRIMARY KEY (app_id, id)
       );
       CREATE TABLE IF NOT EXISTS blobs (
         hash TEXT PRIMARY KEY,
         body TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS version_files (
+        app_id TEXT NOT NULL,
         version_id INTEGER NOT NULL,
         path TEXT NOT NULL,
         hash TEXT NOT NULL,
-        PRIMARY KEY (version_id, path)
+        PRIMARY KEY (app_id, version_id, path)
       );
       CREATE TABLE IF NOT EXISTS pull_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        app_id TEXT NOT NULL,
         base INTEGER NOT NULL,
         kind TEXT NOT NULL,
         note TEXT NOT NULL,
@@ -101,14 +130,16 @@ export class Boot extends DurableObject<BootEnv> {
         last_trial_json TEXT,
         at INTEGER NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_pr_app ON pull_requests (app_id, id DESC);
       CREATE TABLE IF NOT EXISTS inbox_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        app_id TEXT NOT NULL,
         conversation TEXT NOT NULL,
         author TEXT NOT NULL,
         body TEXT NOT NULL,
         at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_inbox_conv ON inbox_messages (conversation);
+      CREATE INDEX IF NOT EXISTS idx_inbox_app_conv ON inbox_messages (app_id, conversation);
       CREATE TABLE IF NOT EXISTS rate_limits (
         bucket TEXT NOT NULL,
         sender TEXT NOT NULL,
@@ -116,18 +147,35 @@ export class Boot extends DurableObject<BootEnv> {
       );
       CREATE INDEX IF NOT EXISTS idx_rl_bucket_sender ON rate_limits (bucket, sender, at);
     `);
-
-    const existing = this.sqlExec<{ id: number }>("SELECT id FROM versions LIMIT 1");
-    if (existing.length === 0) {
-      await this.writeVersionRow(1, SEED_FILES, SEED_VERSION_NOTE, "system");
-    }
-
-    this.initialized = true;
+    this.schemaReady = true;
   }
 
-  private async writeVersionRow(id: number, files: Record<string, string>, note: string, author: string): Promise<void> {
+  private async ensureApp(appId: string): Promise<boolean> {
+    this.ensureSchema();
+    if (!isValidAppId(appId)) return false;
+    if (this.seededApps.has(appId)) return true;
+
+    const existing = this.sqlExec<{ id: number }>(
+      "SELECT id FROM versions WHERE app_id = ? LIMIT 1",
+      appId,
+    );
+    if (existing.length === 0) {
+      const files = getSeedFilesForApp(appId);
+      if (!files) return false;
+      const note =
+        appId === "workbench"
+          ? SEED_VERSION_NOTE
+          : `Synced ${appId} from ExtensibleWebApps/demos/${appId} (v1)`;
+      await this.writeVersionRow(appId, 1, files, note, "system");
+    }
+    this.seededApps.add(appId);
+    return true;
+  }
+
+  private async writeVersionRow(appId: string, id: number, files: Record<string, string>, note: string, author: string): Promise<void> {
     this.ctx.storage.sql.exec(
-      "INSERT INTO versions (id, note, author, at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO versions (app_id, id, note, author, at) VALUES (?, ?, ?, ?, ?)",
+      appId,
       id,
       note.slice(0, 500),
       author.slice(0, 120),
@@ -137,7 +185,8 @@ export class Boot extends DurableObject<BootEnv> {
       const hash = await sha256Hex(body);
       this.ctx.storage.sql.exec("INSERT OR IGNORE INTO blobs (hash, body) VALUES (?, ?)", hash, body);
       this.ctx.storage.sql.exec(
-        "INSERT INTO version_files (version_id, path, hash) VALUES (?, ?, ?)",
+        "INSERT INTO version_files (app_id, version_id, path, hash) VALUES (?, ?, ?, ?)",
+        appId,
         id,
         filePath,
         hash,
@@ -146,7 +195,7 @@ export class Boot extends DurableObject<BootEnv> {
   }
 
   private async checkRateLimit(bucket: string, senderKey: string, maxPerWindow: number, windowMs: number, globalMax: number): Promise<boolean> {
-    await this.ensureReady();
+    this.ensureSchema();
     const now = Date.now();
     this.ctx.storage.sql.exec("DELETE FROM rate_limits WHERE bucket = ? AND at < ?", bucket, now - windowMs);
     const [{ gc }] = this.sqlExec<{ gc: number }>("SELECT count(*) AS gc FROM rate_limits WHERE bucket = ?", bucket);
@@ -161,31 +210,71 @@ export class Boot extends DurableObject<BootEnv> {
     return true;
   }
 
-  async getLiveVersion(): Promise<{ id: number; at: number; note: string }> {
-    await this.ensureReady();
+  async listApps(): Promise<AppSummary[]> {
+    await this.ensureApp("workbench");
+    const wbVer = (await this.getLiveVersion("workbench")).id;
+    const apps: AppSummary[] = [
+      {
+        id: "workbench",
+        title: "Hybrid Workbench",
+        description: "Root Fabric Dynamic Worker (items SQLite facet) + EWA Web Worker plugin host + Promote-to-PR.",
+        url: "/",
+        fabricUrl: "/_fabric",
+        version: wbVer,
+        hasServerPlugin: true,
+        serverRoute: "/api/items",
+      },
+    ];
+    for (const slug of EWA_DEMO_NAMES) {
+      await this.ensureApp(slug);
+      const ver = (await this.getLiveVersion(slug)).id;
+      const meta = EWA_DEMO_META[slug];
+      apps.push({
+        id: slug,
+        title: meta.title,
+        description: meta.description,
+        url: `/demos/${slug}/`,
+        fabricUrl: `/demos/${slug}/_fabric`,
+        version: ver,
+        hasServerPlugin: meta.hasServerPlugin,
+        ...(slug === "survey" ? { serverRoute: "/demos/survey/answer?survey=demo" } : {}),
+      });
+    }
+    return apps;
+  }
+
+  async getLiveVersion(appId: string): Promise<{ id: number; at: number; note: string }> {
+    await this.ensureApp(appId);
     const [row] = this.sqlExec<{ id: number; at: number; note: string }>(
-      "SELECT id, at, note FROM versions ORDER BY id DESC LIMIT 1",
+      "SELECT id, at, note FROM versions WHERE app_id = ? ORDER BY id DESC LIMIT 1",
+      appId,
     );
     return { id: row.id, at: row.at, note: row.note };
   }
 
-  async listVersions(includeAuthor: boolean): Promise<Array<{ id: number; at: number; note: string; author?: string }>> {
-    await this.ensureReady();
+  async listVersions(appId: string, includeAuthor: boolean): Promise<Array<{ id: number; at: number; note: string; author?: string }>> {
+    if (!(await this.ensureApp(appId))) return [];
     const rows = this.sqlExec<{ id: number; at: number; note: string; author: string }>(
-      "SELECT id, at, note, author FROM versions ORDER BY id DESC LIMIT 100",
+      "SELECT id, at, note, author FROM versions WHERE app_id = ? ORDER BY id DESC LIMIT 100",
+      appId,
     );
     return rows.map((r) =>
       includeAuthor ? { id: r.id, at: r.at, note: r.note, author: r.author } : { id: r.id, at: r.at, note: r.note },
     );
   }
 
-  async getSourceManifest(versionArg: number | "live"): Promise<{ version: number; files: Record<string, string> } | null> {
-    await this.ensureReady();
-    const targetId = versionArg === "live" ? (await this.getLiveVersion()).id : versionArg;
-    const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE id = ?", targetId);
+  async getSourceManifest(appId: string, versionArg: number | "live"): Promise<{ version: number; files: Record<string, string> } | null> {
+    if (!(await this.ensureApp(appId))) return null;
+    const targetId = versionArg === "live" ? (await this.getLiveVersion(appId)).id : versionArg;
+    const exists = this.sqlExec<{ id: number }>(
+      "SELECT id FROM versions WHERE app_id = ? AND id = ?",
+      appId,
+      targetId,
+    );
     if (exists.length === 0) return null;
     const rows = this.sqlExec<{ path: string; hash: string }>(
-      "SELECT path, hash FROM version_files WHERE version_id = ? ORDER BY path ASC",
+      "SELECT path, hash FROM version_files WHERE app_id = ? AND version_id = ? ORDER BY path ASC",
+      appId,
       targetId,
     );
     const files: Record<string, string> = {};
@@ -193,14 +282,15 @@ export class Boot extends DurableObject<BootEnv> {
     return { version: targetId, files };
   }
 
-  async getSourceFile(versionArg: number | "live", filePath: string): Promise<{ version: number; path: string; hash: string; body: string } | null> {
-    await this.ensureReady();
-    const targetId = versionArg === "live" ? (await this.getLiveVersion()).id : versionArg;
+  async getSourceFile(appId: string, versionArg: number | "live", filePath: string): Promise<{ version: number; path: string; hash: string; body: string } | null> {
+    if (!(await this.ensureApp(appId))) return null;
+    const targetId = versionArg === "live" ? (await this.getLiveVersion(appId)).id : versionArg;
     const rows = this.sqlExec<{ hash: string; body: string }>(
       `SELECT vf.hash AS hash, b.body AS body
        FROM version_files vf
        JOIN blobs b ON b.hash = vf.hash
-       WHERE vf.version_id = ? AND vf.path = ?`,
+       WHERE vf.app_id = ? AND vf.version_id = ? AND vf.path = ?`,
+      appId,
       targetId,
       filePath,
     );
@@ -208,14 +298,20 @@ export class Boot extends DurableObject<BootEnv> {
     return { version: targetId, path: filePath, hash: rows[0].hash, body: rows[0].body };
   }
 
-  private async getFileBodies(versionId: number): Promise<Record<string, string> | null> {
-    const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE id = ?", versionId);
+  private async getFileBodies(appId: string, versionId: number): Promise<Record<string, string> | null> {
+    if (!(await this.ensureApp(appId))) return null;
+    const exists = this.sqlExec<{ id: number }>(
+      "SELECT id FROM versions WHERE app_id = ? AND id = ?",
+      appId,
+      versionId,
+    );
     if (exists.length === 0) return null;
     const rows = this.sqlExec<{ path: string; body: string }>(
       `SELECT vf.path AS path, b.body AS body
        FROM version_files vf
        JOIN blobs b ON b.hash = vf.hash
-       WHERE vf.version_id = ?`,
+       WHERE vf.app_id = ? AND vf.version_id = ?`,
+      appId,
       versionId,
     );
     const out: Record<string, string> = {};
@@ -223,7 +319,7 @@ export class Boot extends DurableObject<BootEnv> {
     return out;
   }
 
-  private loadDynamicAppClass(codeKey: string, files: Record<string, string>) {
+  private loadWorkbenchAppClass(codeKey: string, files: Record<string, string>) {
     const serverModules: Record<string, string> = {};
     for (const [p, body] of Object.entries(files)) {
       if (p.startsWith("server/") && p.endsWith(".js")) {
@@ -231,7 +327,7 @@ export class Boot extends DurableObject<BootEnv> {
       }
     }
     if (!serverModules["app.js"]) {
-      throw new Error("Missing server/app.js in version tree.");
+      throw new Error("Missing server/app.js in workbench version tree.");
     }
     const worker = this.env.LOADER.get(codeKey, () => ({
       compatibilityDate: "2026-12-01",
@@ -244,46 +340,111 @@ export class Boot extends DurableObject<BootEnv> {
     return worker.getDurableObjectClass("App");
   }
 
+  private loadEwaServerPluginClass(codeKey: string, pluginSource: string) {
+    const wrapped = wrapEwaServerPlugin(pluginSource);
+    const worker = this.env.LOADER.get(codeKey, () => ({
+      compatibilityDate: "2026-12-01",
+      compatibilityFlags: ["no_nodejs_compat", "no_nodejs_compat_v2"],
+      mainModule: wrapped.mainModule,
+      modules: wrapped.modules,
+      env: {},
+      globalOutbound: null,
+    }));
+    return worker.getDurableObjectClass("ServerPluginFacet");
+  }
+
   async forwardToLiveApp(request: Request): Promise<Response> {
-    await this.ensureReady();
-    const live = await this.getLiveVersion();
-    const files = await this.getFileBodies(live.id);
+    await this.ensureApp("workbench");
+    const live = await this.getLiveVersion("workbench");
+    const files = await this.getFileBodies("workbench", live.id);
     if (!files) return Response.json({ error: "Live version missing." }, { status: 500 });
     const serverHash = await sha256Hex(files["server/app.js"] ?? "");
-    const AppClass = this.loadDynamicAppClass(`fabric-ewa:live:v${live.id}:${serverHash.slice(0, 16)}`, files);
-    const facetName = `app-live-v${live.id}`;
-    // Keep one persistent SQLite facet across code upgrades by using a stable facet name
-    // when possible, aborting only when the version changes.
+    const AppClass = this.loadWorkbenchAppClass(`fabric-ewa:wb:v${live.id}:${serverHash.slice(0, 16)}`, files);
     const stableFacet = "app-live";
-    const key = this.ctx.storage.kv.get<string>("live-code-key");
+    const key = this.ctx.storage.kv.get<string>("wb-code-key");
     const nextKey = `v${live.id}:${serverHash.slice(0, 16)}`;
     if (key && key !== nextKey) {
       this.facets.abort?.(stableFacet, new Error("Code version updated"));
     }
-    this.ctx.storage.kv.put("live-code-key", nextKey);
-    void facetName;
+    this.ctx.storage.kv.put("wb-code-key", nextKey);
     const stub = this.facets.get(stableFacet, () => ({ class: AppClass }));
     return stub.fetch(request);
   }
 
-  async getPublicData(versionArg: number | "live"): Promise<{ version: number; app: unknown; policy: string } | null> {
-    await this.ensureReady();
-    const targetId = versionArg === "live" ? (await this.getLiveVersion()).id : versionArg;
-    const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE id = ?", targetId);
+  // Option C seam: executes a real EWA `runs: "server"` plugin straight out of
+  // Fabric Boot's live SQLite version tree inside an isolated Dynamic Worker facet.
+  async forwardToEwaServerPlugin(appId: string, pluginPath: string, request: Request): Promise<Response> {
+    if (!(await this.ensureApp(appId))) {
+      return Response.json({ error: `Unknown app: ${appId}` }, { status: 404 });
+    }
+    const live = await this.getLiveVersion(appId);
+    const file = await this.getSourceFile(appId, live.id, pluginPath);
+    if (!file) {
+      return Response.json({ error: `Server plugin ${pluginPath} not found in ${appId} v${live.id}.` }, { status: 404 });
+    }
+    const facetName = `ewa-srv-${appId}`;
+    const kvKey = `srv-key:${appId}`;
+    const nextKey = `v${live.id}:${file.hash.slice(0, 16)}`;
+    const prevKey = this.ctx.storage.kv.get<string>(kvKey);
+    if (prevKey && prevKey !== nextKey) {
+      this.facets.abort?.(facetName, new Error("Server plugin version updated"));
+    }
+    this.ctx.storage.kv.put(kvKey, nextKey);
+    const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:srv:${appId}:${nextKey}`, file.body);
+    const stub = this.facets.get(facetName, () => ({ class: PluginClass }));
+    return stub.fetch(request);
+  }
+
+  async getPublicData(appId: string, versionArg: number | "live"): Promise<{ appId: string; version: number; app: unknown; policy: string } | null> {
+    if (!(await this.ensureApp(appId))) return null;
+    const targetId = versionArg === "live" ? (await this.getLiveVersion(appId)).id : versionArg;
+    const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE app_id = ? AND id = ?", appId, targetId);
     if (exists.length === 0) return null;
-    const shareRes = await this.forwardToLiveApp(new Request("https://fabric-app/_share"));
-    const appData = shareRes.ok ? await shareRes.json() : {};
+
+    if (appId === "workbench") {
+      const shareRes = await this.forwardToLiveApp(new Request("https://fabric-app/_share"));
+      const appData = shareRes.ok ? await shareRes.json() : {};
+      return {
+        appId,
+        version: targetId,
+        app: appData,
+        policy: "Only data returned by server/app.js GET /_share is exported. Rate-limit tables, inbox threads, and secrets stay behind.",
+      };
+    }
+
+    const files = await this.getFileBodies(appId, targetId);
+    const serverPlugins = files ? findServerPlugins(files) : [];
+    if (serverPlugins.length > 0) {
+      const shareRes = await this.forwardToEwaServerPlugin(appId, serverPlugins[0], new Request("https://fabric-app/_share"));
+      const appData = shareRes.ok ? await shareRes.json() : {};
+      return {
+        appId,
+        version: targetId,
+        app: appData,
+        policy: `Exported from ${serverPlugins[0]} running inside a Dynamic Worker SQLite facet (GET /_share).`,
+      };
+    }
+
+    const pluginIds = files
+      ? Object.entries(files)
+          .filter(([p]) => p.endsWith(".js"))
+          .map(([p, body]) => {
+            const parsed = parsePluginManifest(body);
+            return parsed.ok ? { path: p, id: parsed.manifest.id, permissions: parsed.manifest.permissions } : { path: p, id: null };
+          })
+      : [];
     return {
+      appId,
       version: targetId,
-      app: appData,
-      policy: "Only data returned by server/app.js GET /_share is exported. Rate-limit tables, inbox threads, and secrets stay behind.",
+      app: { plugins: pluginIds },
+      policy: "Client-only Extensible Web App; user records stay in browser OPFS/IndexedDB, not on this server.",
     };
   }
 
   async getAppManifest(): Promise<{ version: number; plugins: Array<{ path: string; manifest: PluginManifest }>; samples: typeof SAMPLE_USER_PLUGINS }> {
-    await this.ensureReady();
-    const live = await this.getLiveVersion();
-    const files = await this.getFileBodies(live.id);
+    await this.ensureApp("workbench");
+    const live = await this.getLiveVersion("workbench");
+    const files = await this.getFileBodies("workbench", live.id);
     const plugins: Array<{ path: string; manifest: PluginManifest }> = [];
     if (files) {
       for (const [p, body] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
@@ -295,45 +456,43 @@ export class Boot extends DurableObject<BootEnv> {
     return { version: live.id, plugins, samples: SAMPLE_USER_PLUGINS };
   }
 
-  // Runs candidate server/app.js in an isolated Dynamic Worker inside a cloned SQLite facet
-  // (falling back to a fresh ephemeral facet if clone() is unavailable), and audits every plugin manifest.
-  async trialFiles(candidateFiles: Record<string, string>, label: string): Promise<TrialReport> {
-    await this.ensureReady();
+  async trialFiles(appId: string, candidateFiles: Record<string, string>, label: string): Promise<TrialReport> {
+    await this.ensureApp(appId);
     const probes: ProbeCheck[] = [];
     const pluginAudit: PluginAuditEntry[] = [];
 
+    // 1. Audit plugins in candidate tree
     for (const [p, body] of Object.entries(candidateFiles).sort(([a], [b]) => a.localeCompare(b))) {
-      if (!p.startsWith("client/plugins/") || !p.endsWith(".js")) continue;
+      if (!p.endsWith(".js")) continue;
+      if (appId === "workbench" && !p.startsWith("client/plugins/")) continue;
       const res = parsePluginManifest(body);
       if (res.ok) pluginAudit.push({ path: p, ok: true, manifest: res.manifest });
-      else pluginAudit.push({ path: p, ok: false, error: res.error });
+      else if (body.includes("export const manifest")) pluginAudit.push({ path: p, ok: false, error: res.error });
     }
 
-    const trialFacet = `trial-${label}-${crypto.randomUUID().slice(0, 8)}`;
-    let clonedFacet = false;
-    try {
-      // Ensure live facet exists before cloning.
-      await this.forwardToLiveApp(new Request("https://fabric-app/_health"));
-      if (typeof this.facets.clone === "function") {
-        this.facets.clone("app-live", trialFacet);
-        clonedFacet = true;
+    // 2. Workbench dynamic worker facet trial
+    if (appId === "workbench") {
+      const trialFacet = `trial-wb-${label}-${crypto.randomUUID().slice(0, 8)}`;
+      let clonedFacet = false;
+      try {
+        await this.forwardToLiveApp(new Request("https://fabric-app/_health"));
+        if (typeof this.facets.clone === "function") {
+          this.facets.clone("app-live", trialFacet);
+          clonedFacet = true;
+        }
+      } catch {
+        clonedFacet = false;
       }
-    } catch {
-      clonedFacet = false;
-    }
 
-    try {
-      const hash = await sha256Hex(candidateFiles["server/app.js"] ?? "");
-      const AppClass = this.loadDynamicAppClass(`fabric-ewa:trial:${label}:${hash.slice(0, 16)}`, candidateFiles);
-      const stub = this.facets.get(trialFacet, () => ({ class: AppClass }));
-
-      const checks = [
-        { name: "Health check", path: "/_health" },
-        { name: "Items API", path: "/api/items" },
-        { name: "Public share() export", path: "/_share" },
-      ];
-      for (const chk of checks) {
-        try {
+      try {
+        const hash = await sha256Hex(candidateFiles["server/app.js"] ?? "");
+        const AppClass = this.loadWorkbenchAppClass(`fabric-ewa:trial:wb:${label}:${hash.slice(0, 16)}`, candidateFiles);
+        const stub = this.facets.get(trialFacet, () => ({ class: AppClass }));
+        for (const chk of [
+          { name: "Health check", path: "/_health" },
+          { name: "Items API", path: "/api/items" },
+          { name: "Public share() export", path: "/_share" },
+        ]) {
           const res = await stub.fetch(new Request(`https://fabric-app${chk.path}`));
           const text = await res.text();
           let ok = res.status === 200;
@@ -344,58 +503,126 @@ export class Boot extends DurableObject<BootEnv> {
               if (chk.path === "/_health") ok = parsed.ok === true;
               if (chk.path === "/api/items" || chk.path === "/_share") ok = Array.isArray(parsed.items);
               if (Array.isArray(parsed.items)) detail = `${parsed.items.length} item(s) readable in ${clonedFacet ? "cloned" : "fresh"} facet`;
-              else detail = text.slice(0, 160);
             } catch {
               ok = false;
-              detail = "Response was not valid JSON.";
+              detail = "Invalid JSON response.";
             }
-          } else {
-            detail = text.slice(0, 180);
           }
           probes.push({ name: chk.name, path: chk.path, status: res.status, ok, detail });
-        } catch (err) {
+        }
+      } catch (err) {
+        probes.push({ name: "Dynamic Worker boot", path: "server/app.js", status: "BOOT_ERROR", ok: false, detail: err instanceof Error ? err.message : String(err) });
+      } finally {
+        try { this.facets.delete?.(trialFacet); } catch {}
+      }
+      const ok = probes.every((p) => p.ok) && pluginAudit.every((a) => a.ok);
+      return { ok, appId, clonedFacet, facetMode: clonedFacet ? "cloned" : "fresh", probes, pluginAudit };
+    }
+
+    // 3. EWA demo static checks (app.html + relative plugin links)
+    const appHtml = candidateFiles["app.html"];
+    probes.push({
+      name: "app.html present",
+      path: "app.html",
+      status: appHtml ? 200 : 404,
+      ok: Boolean(appHtml),
+      detail: appHtml ? `${appHtml.length} bytes` : "Missing app.html",
+    });
+
+    if (appHtml) {
+      const linked = [...appHtml.matchAll(/<link\b[^>]*rel=["'](?:plugin|plugin-sample|agent)["'][^>]*href=["']([^"']+)["']/gi)].map((m) => m[1]);
+      const missing: string[] = [];
+      for (const href of linked) {
+        if (href.startsWith("/std/") || href.startsWith("/platform/")) continue;
+        if (href.startsWith("../")) {
+          const m = href.match(/^\.\.\/([^/]+)\/(.+)$/);
+          if (m && Object.hasOwn(EWA_DEMOS_SEED, m[1]) && Object.hasOwn(EWA_DEMOS_SEED[m[1]], m[2])) continue;
+          missing.push(href);
+          continue;
+        }
+        if (!Object.hasOwn(candidateFiles, href)) missing.push(href);
+      }
+      probes.push({
+        name: "Linked plugin/agent files",
+        path: "app.html",
+        status: missing.length === 0 ? "OK" : "MISSING",
+        ok: missing.length === 0,
+        detail: missing.length === 0 ? `${linked.length} link(s) resolved` : `Missing: ${missing.join(", ")}`,
+      });
+    }
+
+    // 4. Option C: If this EWA app contains a `runs: "server"` plugin (e.g. survey/collect.js),
+    // clone its live SQLite facet and execute the patched plugin inside a Dynamic Worker!
+    const serverPlugins = findServerPlugins(candidateFiles);
+    if (serverPlugins.length > 0) {
+      const pluginPath = serverPlugins[0];
+      const liveFacet = `ewa-srv-${appId}`;
+      const trialFacet = `trial-srv-${appId}-${label}-${crypto.randomUUID().slice(0, 8)}`;
+      let clonedFacet = false;
+      try {
+        await this.forwardToEwaServerPlugin(appId, pluginPath, new Request("https://fabric-app/_health"));
+        if (typeof this.facets.clone === "function") {
+          this.facets.clone(liveFacet, trialFacet);
+          clonedFacet = true;
+        }
+      } catch {
+        clonedFacet = false;
+      }
+
+      try {
+        const hash = await sha256Hex(candidateFiles[pluginPath]);
+        const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:trial:${appId}:${label}:${hash.slice(0, 16)}`, candidateFiles[pluginPath]);
+        const stub = this.facets.get(trialFacet, () => ({ class: PluginClass }));
+
+        const routeChecks = [
+          { name: `Server plugin health (${pluginPath})`, path: "/_health" },
+          { name: `Server plugin share() export`, path: "/_share" },
+          ...(appId === "survey" ? [{ name: "Public route GET /answer?survey=demo", path: "/answer?survey=demo" }] : []),
+        ];
+        for (const chk of routeChecks) {
+          const res = await stub.fetch(new Request(`https://fabric-app${chk.path}`));
+          const text = await res.text();
           probes.push({
             name: chk.name,
             path: chk.path,
-            status: "ERROR",
-            ok: false,
-            detail: err instanceof Error ? err.message : String(err),
+            status: res.status,
+            ok: res.status === 200,
+            detail: res.status === 200 ? `${text.length} bytes (${clonedFacet ? "cloned" : "fresh"} facet)` : text.slice(0, 180),
           });
         }
+      } catch (err) {
+        probes.push({
+          name: `Server plugin boot (${pluginPath})`,
+          path: pluginPath,
+          status: "BOOT_ERROR",
+          ok: false,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        try { this.facets.delete?.(trialFacet); } catch {}
       }
-    } catch (err) {
-      probes.push({
-        name: "Dynamic Worker boot",
-        path: "server/app.js",
-        status: "BOOT_ERROR",
-        ok: false,
-        detail: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      try {
-        this.facets.delete?.(trialFacet);
-      } catch {
-        // best-effort cleanup
-      }
+
+      const ok = probes.every((p) => p.ok) && pluginAudit.every((a) => a.ok);
+      return { ok, appId, clonedFacet, facetMode: clonedFacet ? "cloned" : "fresh", probes, pluginAudit };
     }
 
     const ok = probes.every((p) => p.ok) && pluginAudit.every((a) => a.ok);
-    return { ok, clonedFacet, facetMode: clonedFacet ? "cloned" : "fresh", probes, pluginAudit };
+    return { ok, appId, clonedFacet: false, facetMode: "static-only", probes, pluginAudit };
   }
 
-  async publishVersion(input: {
+  async publishVersion(appId: string, input: {
     base: number;
     note: string;
     author: string;
     files?: Record<string, string>;
     changes?: unknown[];
   }): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
-    await this.ensureReady();
-    const live = await this.getLiveVersion();
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const live = await this.getLiveVersion(appId);
     if (input.base !== live.id) {
       return { ok: false, status: 409, error: `Stale base version ${input.base}; live version is ${live.id}.` };
     }
-    const baseFiles = await this.getFileBodies(live.id);
+    const baseFiles = await this.getFileBodies(appId, live.id);
     if (!baseFiles) return { ok: false, status: 500, error: "Live version files missing." };
 
     let nextFiles: Record<string, string>;
@@ -409,34 +636,34 @@ export class Boot extends DurableObject<BootEnv> {
       return { ok: false, status: 400, error: "Provide `changes` or `files`." };
     }
 
-    const trial = await this.trialFiles(nextFiles, `pub-${live.id + 1}`);
+    const trial = await this.trialFiles(appId, nextFiles, `pub-${live.id + 1}`);
     if (!trial.ok) {
       return { ok: false, status: 422, error: "Pre-publish trial failed. Live version unchanged.", trial };
     }
-
     const nextId = live.id + 1;
-    await this.writeVersionRow(nextId, nextFiles, input.note || `Version ${nextId}`, input.author);
+    await this.writeVersionRow(appId, nextId, nextFiles, input.note || `Version ${nextId}`, input.author);
     return { ok: true, status: 201, version: nextId, trial };
   }
 
-  async undoVersion(targetVersion: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number }> {
-    await this.ensureReady();
-    const live = await this.getLiveVersion();
+  async undoVersion(appId: string, targetVersion: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const live = await this.getLiveVersion(appId);
     if (targetVersion < 1 || targetVersion > live.id) {
       return { ok: false, status: 404, error: `Version ${targetVersion} not found.` };
     }
     const restoreFrom = targetVersion === 1 ? 1 : targetVersion - 1;
-    const files = await this.getFileBodies(restoreFrom);
+    const files = await this.getFileBodies(appId, restoreFrom);
     if (!files) return { ok: false, status: 404, error: `Could not load version ${restoreFrom}.` };
     const nextId = live.id + 1;
-    await this.writeVersionRow(nextId, files, `Undo v${targetVersion} (restored v${restoreFrom})`, author);
+    await this.writeVersionRow(appId, nextId, files, `Undo v${targetVersion} (restored v${restoreFrom})`, author);
     return { ok: true, status: 200, version: nextId };
   }
 
-  async listPullRequests(): Promise<PullRequestRecord[]> {
-    await this.ensureReady();
+  async listPullRequests(appId: string): Promise<PullRequestRecord[]> {
+    if (!(await this.ensureApp(appId))) return [];
     const rows = this.sqlExec<{
       id: number;
+      app_id: string;
       base: number;
       kind: "prose" | "patch" | "source";
       note: string;
@@ -445,9 +672,13 @@ export class Boot extends DurableObject<BootEnv> {
       status: string;
       last_trial_json: string | null;
       at: number;
-    }>("SELECT id, base, kind, note, changes_json, preview_diff, status, last_trial_json, at FROM pull_requests ORDER BY id DESC LIMIT 20");
+    }>(
+      "SELECT id, app_id, base, kind, note, changes_json, preview_diff, status, last_trial_json, at FROM pull_requests WHERE app_id = ? ORDER BY id DESC LIMIT 20",
+      appId,
+    );
     return rows.map((r) => ({
       id: r.id,
+      appId: r.app_id,
       base: r.base,
       kind: r.kind,
       note: r.note,
@@ -459,17 +690,17 @@ export class Boot extends DurableObject<BootEnv> {
     }));
   }
 
-  async createPullRequest(input: {
+  async createPullRequest(appId: string, input: {
     base: number;
     note: string;
     changes?: unknown[];
     senderKey: string;
-  }): Promise<{ ok: boolean; status: number; error?: string; id?: number; kind?: string; previewDiff?: string | null }> {
-    await this.ensureReady();
-    const allowed = await this.checkRateLimit("pr", input.senderKey, 20, DAY_MS, 200);
-    if (!allowed) return { ok: false, status: 429, error: "Daily PR limit reached (20/day per sender prefix)." };
+  }): Promise<{ ok: boolean; status: number; error?: string; id?: number; appId?: string; kind?: string; previewDiff?: string | null }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const allowed = await this.checkRateLimit("pr", input.senderKey, 30, DAY_MS, 300);
+    if (!allowed) return { ok: false, status: 429, error: "Daily PR limit reached." };
 
-    const baseFiles = await this.getFileBodies(input.base);
+    const baseFiles = await this.getFileBodies(appId, input.base);
     if (!baseFiles) return { ok: false, status: 404, error: `Unknown base version: ${input.base}` };
 
     let kind: "prose" | "patch" = "prose";
@@ -488,8 +719,9 @@ export class Boot extends DurableObject<BootEnv> {
     if (!cleanNote) return { ok: false, status: 400, error: "Provide a non-empty pull request description." };
 
     const [row] = this.sqlExec<{ id: number }>(
-      `INSERT INTO pull_requests (base, kind, note, changes_json, preview_diff, status, at)
-       VALUES (?, ?, ?, ?, ?, 'queued', ?) RETURNING id`,
+      `INSERT INTO pull_requests (app_id, base, kind, note, changes_json, preview_diff, status, at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?) RETURNING id`,
+      appId,
       input.base,
       kind,
       cleanNote,
@@ -497,83 +729,76 @@ export class Boot extends DurableObject<BootEnv> {
       previewDiff,
       Date.now(),
     );
-    return { ok: true, status: 201, id: row.id, kind, previewDiff };
+    return { ok: true, status: 201, id: row.id, appId, kind, previewDiff };
   }
 
-  async trialPullRequest(prId: number, senderKey: string): Promise<{ ok: boolean; status: number; error?: string; trial?: TrialReport }> {
-    await this.ensureReady();
-    const allowed = await this.checkRateLimit("trial", senderKey, 20, HOUR_MS, 200);
-    if (!allowed) return { ok: false, status: 429, error: "Trial rate limit reached (20/hour)." };
+  async trialPullRequest(appId: string, prId: number, senderKey: string): Promise<{ ok: boolean; status: number; error?: string; trial?: TrialReport }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const allowed = await this.checkRateLimit("trial", senderKey, 25, HOUR_MS, 250);
+    if (!allowed) return { ok: false, status: 429, error: "Trial rate limit reached." };
 
     const rows = this.sqlExec<{ id: number; base: number; changes_json: string | null }>(
-      "SELECT id, base, changes_json FROM pull_requests WHERE id = ?",
+      "SELECT id, base, changes_json FROM pull_requests WHERE app_id = ? AND id = ?",
+      appId,
       prId,
     );
-    if (rows.length === 0) return { ok: false, status: 404, error: `Pull request #${prId} not found.` };
+    if (rows.length === 0) return { ok: false, status: 404, error: `Pull request #${prId} not found in ${appId}.` };
     const pr = rows[0];
     if (!pr.changes_json) {
       return { ok: false, status: 400, error: `Pull request #${prId} is prose-only and has no structured changes to trial.` };
     }
 
-    const baseFiles = await this.getFileBodies(pr.base);
+    const baseFiles = await this.getFileBodies(appId, pr.base);
     if (!baseFiles) return { ok: false, status: 404, error: `Base version ${pr.base} not found.` };
     const applied = applyChanges(baseFiles, JSON.parse(pr.changes_json));
     if (!applied.ok) return { ok: false, status: applied.status, error: applied.error };
 
-    const trial = await this.trialFiles(applied.files, `pr-${prId}`);
+    const trial = await this.trialFiles(appId, applied.files, `pr-${prId}`);
     this.ctx.storage.sql.exec("UPDATE pull_requests SET last_trial_json = ? WHERE id = ?", JSON.stringify(trial), prId);
     return { ok: true, status: 200, trial };
   }
 
-  private async buildInboxReply(question: string): Promise<string> {
+  private async buildInboxReply(appId: string, question: string): Promise<string> {
     const q = question.toLowerCase();
-    const live = await this.getLiveVersion();
-    const manifest = await this.getAppManifest();
-    const source = await this.getSourceManifest(live.id);
+    const live = await this.getLiveVersion(appId);
+    const source = await this.getSourceManifest(appId, live.id);
     const files = source ? Object.keys(source.files) : [];
-    const [{ prCount }] = this.sqlExec<{ prCount: number }>("SELECT count(*) AS prCount FROM pull_requests");
+    const prefix = appId === "workbench" ? "/_fabric" : `/demos/${appId}/_fabric`;
 
-    if (/plugin|ewa|worker|slot|place/.test(q)) {
+    if (/source|file|hash|sha|code/.test(q)) {
       return [
-        `Live version ${live.id} ships ${manifest.plugins.length} browser Worker plugins:`,
-        ...manifest.plugins.map((p) => `- ${p.manifest.id} (${p.path}) permissions=[${p.manifest.permissions.join(", ")}]`),
-        "Add user plugins inside Customize, then click Promote to Fabric PR to submit them upstream.",
+        `App "${appId}" (version ${live.id}) has ${files.length} content-addressed files:`,
+        ...files.slice(0, 25).map((f) => `- ${prefix}/source/live/${f}`),
+        files.length > 25 ? `... and ${files.length - 25} more.` : "",
+      ].filter(Boolean).join("\n");
+    }
+    if (/pull|pr\b|trial|facet|patch/.test(q)) {
+      return [
+        `Submit a PR with POST ${prefix}/pull-requests using {"note":"...","base":${live.id},"changes":[{"path":"...","old":"...","new":"..."}]}.`,
+        `Trial any patch PR with POST ${prefix}/pull-requests/:id/trial (uses cloned SQLite facets for apps with Dynamic Worker server code).`,
       ].join("\n");
     }
-    if (/trial|facet|clone|dynamic|server/.test(q)) {
-      return [
-        "server/app.js runs inside a Cloudflare Dynamic Worker (env.LOADER) with globalOutbound: null bound to a SQLite facet.",
-        `Submit a patch PR via POST /_fabric/pull-requests, then run POST /_fabric/pull-requests/:id/trial to test it on a cloned ephemeral facet.`,
-      ].join("\n");
-    }
-    if (/source|file|hash|sha/.test(q)) {
-      return [
-        `Version ${live.id} tracks ${files.length} content-addressed files:`,
-        ...files.map((f) => `- /_fabric/source/live/${f}`),
-      ].join("\n");
-    }
-    return [
-      `fabric-ewa hybrid runtime is live on version ${live.id} (${files.length} files, ${manifest.plugins.length} plugins, ${prCount} queued PR(s)).`,
-      "Ask about: plugins, Dynamic Worker facets/trials, or source files.",
-    ].join("\n");
+    return `App "${appId}" is live on version ${live.id} (${files.length} files). Ask about source files, pull requests, or cloned-facet trials.`;
   }
 
-  async postInbox(input: { conversation?: string; body: string; senderKey: string }): Promise<{ ok: boolean; status: number; error?: string; conversation?: string; reply?: string }> {
-    await this.ensureReady();
+  async postInbox(appId: string, input: { conversation?: string; body: string; senderKey: string }): Promise<{ ok: boolean; status: number; error?: string; conversation?: string; reply?: string }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
     const allowed = await this.checkRateLimit("inbox", input.senderKey, 20, DAY_MS, 200);
     if (!allowed) return { ok: false, status: 429, error: "Daily inbox limit reached." };
     const body = input.body.trim().slice(0, 4000);
     if (!body) return { ok: false, status: 400, error: "POST a non-empty plain-text question." };
     const conversation = input.conversation ?? crypto.randomUUID().replace(/-/g, "");
     this.ctx.storage.sql.exec(
-      "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'them', ?, ?)",
+      "INSERT INTO inbox_messages (app_id, conversation, author, body, at) VALUES (?, ?, 'them', ?, ?)",
+      appId,
       conversation,
       body,
       Date.now(),
     );
-    const reply = await this.buildInboxReply(body);
+    const reply = await this.buildInboxReply(appId, body);
     this.ctx.storage.sql.exec(
-      "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'agent', ?, ?)",
+      "INSERT INTO inbox_messages (app_id, conversation, author, body, at) VALUES (?, ?, 'agent', ?, ?)",
+      appId,
       conversation,
       reply,
       Date.now(),
@@ -581,17 +806,18 @@ export class Boot extends DurableObject<BootEnv> {
     return { ok: true, status: 200, conversation, reply };
   }
 
-  async getInboxThread(conversation: string): Promise<Array<{ author: string; body: string; at: number }> | null> {
-    await this.ensureReady();
+  async getInboxThread(appId: string, conversation: string): Promise<Array<{ author: string; body: string; at: number }> | null> {
+    if (!(await this.ensureApp(appId))) return null;
     const rows = this.sqlExec<{ author: string; body: string; at: number }>(
-      "SELECT author, body, at FROM inbox_messages WHERE conversation = ? ORDER BY id ASC",
+      "SELECT author, body, at FROM inbox_messages WHERE app_id = ? AND conversation = ? ORDER BY id ASC",
+      appId,
       conversation,
     );
     return rows.length > 0 ? rows : null;
   }
 
-  async handleMcp(body: { id?: unknown; method?: string; params?: Record<string, unknown> }, author: string): Promise<unknown> {
-    await this.ensureReady();
+  async handleMcp(appId: string, body: { id?: unknown; method?: string; params?: Record<string, unknown> }, author: string): Promise<unknown> {
+    await this.ensureApp(appId);
     const reply = (payload: Record<string, unknown>) => ({ jsonrpc: "2.0", id: body.id ?? null, ...payload });
     const method = body.method;
     const params = body.params ?? {};
@@ -601,8 +827,8 @@ export class Boot extends DurableObject<BootEnv> {
         result: {
           protocolVersion: "2025-06-18",
           capabilities: { tools: {} },
-          serverInfo: { name: "fabric-ewa", version: "0.1.0" },
-          instructions: "Hybrid Fabric + Extensible Web Apps server. Call `list_plugins`, `read`, `history`, `trial_pr`, `publish`, or `undo`.",
+          serverInfo: { name: `fabric-ewa:${appId}`, version: "0.2.0" },
+          instructions: `Manage Fabric app "${appId}" with history, read, list_apps, trial_pr, publish, and undo.`,
         },
       });
     }
@@ -611,8 +837,8 @@ export class Boot extends DurableObject<BootEnv> {
       return reply({
         result: {
           tools: [
-            { name: "history", description: "List versions.", inputSchema: { type: "object", properties: {} } },
-            { name: "list_plugins", description: "List live client plugin manifests.", inputSchema: { type: "object", properties: {} } },
+            { name: "list_apps", description: "List all apps hosted in this Fabric Boot DO.", inputSchema: { type: "object", properties: {} } },
+            { name: "history", description: "List versions for this app.", inputSchema: { type: "object", properties: {} } },
             {
               name: "read",
               description: "List all files or read specific file paths from the live version.",
@@ -620,7 +846,7 @@ export class Boot extends DurableObject<BootEnv> {
             },
             {
               name: "trial_pr",
-              description: "Trial a queued pull request on a cloned Dynamic Worker facet.",
+              description: "Trial a queued pull request on a cloned Dynamic Worker facet (plus static plugin checks).",
               inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
             },
             {
@@ -651,25 +877,25 @@ export class Boot extends DurableObject<BootEnv> {
       const textResult = (val: unknown, isError = false) =>
         reply({ result: { content: [{ type: "text", text: typeof val === "string" ? val : JSON.stringify(val, null, 2) }], isError } });
 
-      if (name === "history") return textResult(await this.listVersions(true));
-      if (name === "list_plugins") return textResult((await this.getAppManifest()).plugins);
+      if (name === "list_apps") return textResult(await this.listApps());
+      if (name === "history") return textResult(await this.listVersions(appId, true));
       if (name === "read") {
-        const live = await this.getLiveVersion();
-        const files = await this.getFileBodies(live.id);
+        const live = await this.getLiveVersion(appId);
+        const files = await this.getFileBodies(appId, live.id);
         if (!files) return textResult("Missing live version", true);
         if (!Array.isArray(args.paths) || args.paths.length === 0) {
-          return textResult({ version: live.id, paths: Object.keys(files).sort() });
+          return textResult({ appId, version: live.id, paths: Object.keys(files).sort() });
         }
         const out: Record<string, string> = {};
         for (const p of args.paths) out[String(p)] = files[String(p)] ?? "(no such file)";
-        return textResult({ version: live.id, files: out });
+        return textResult({ appId, version: live.id, files: out });
       }
       if (name === "trial_pr") {
-        const res = await this.trialPullRequest(Number(args.id), "owner-mcp");
+        const res = await this.trialPullRequest(appId, Number(args.id), "owner-mcp");
         return textResult(res, !res.ok);
       }
       if (name === "publish") {
-        const res = await this.publishVersion({
+        const res = await this.publishVersion(appId, {
           base: Number(args.base),
           note: String(args.note ?? ""),
           author,
@@ -678,7 +904,7 @@ export class Boot extends DurableObject<BootEnv> {
         return textResult(res, !res.ok);
       }
       if (name === "undo") {
-        const res = await this.undoVersion(Number(args.version), author);
+        const res = await this.undoVersion(appId, Number(args.version), author);
         return textResult(res, !res.ok);
       }
       return reply({ error: { code: -32601, message: `Unknown tool: ${name}` } });
