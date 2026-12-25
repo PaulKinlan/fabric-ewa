@@ -20,6 +20,7 @@ import {
   normalizeUsername,
 } from "../src/passkeys.ts";
 import { buildUiUrl, parseUiState } from "../public/ui-state.js";
+import { generateInboxReply } from "../src/inbox-agent.ts";
 import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
 import { wrapEwaServerPlugin } from "../src/ewa-server-plugin.ts";
@@ -250,4 +251,26 @@ test("owner session cookie HMAC creation, verification, and formatting", async (
   assert.match(setHttps, /^fabric_owner=.*; Path=\/; HttpOnly; SameSite=Strict; Max-Age=3600; Secure$/);
   const clearHttp = formatOwnerClearCookie(false);
   assert.equal(clearHttp, "fabric_owner=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+});
+
+test("generateInboxReply grounds Workers AI prompt in live app files", async () => {
+  let capturedSystem = "";
+  const res = await generateInboxReply({
+    ai: {
+      async run(_model, inputs) {
+        capturedSystem = inputs.messages[0].content;
+        return { response: "euclid.js builds Euclidean rhythms." };
+      },
+    },
+    appName: "beats",
+    fabricPrefix: "/demos/beats/_fabric",
+    version: 1,
+    files: { "euclid.js": "export const manifest = { id: 'euclid' };" },
+    history: [],
+    question: "What does euclid.js do?",
+    fallbackReply: "fallback",
+  });
+  assert.equal(res.reply, "euclid.js builds Euclidean rhythms.");
+  assert.ok(capturedSystem.includes("/demos/beats/_fabric/source/live/<path>"));
+  assert.ok(capturedSystem.includes("### euclid.js"));
 });

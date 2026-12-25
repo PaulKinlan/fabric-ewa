@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { resolvePasskeyProviderName } from "./aaguid.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "./ewa-demos-seed.ts";
 import { wrapEwaServerPlugin } from "./ewa-server-plugin.ts";
+import { generateInboxReply } from "./inbox-agent.ts";
 import {
   createAuthenticationOptions,
   createRegistrationOptions,
@@ -18,6 +19,7 @@ export interface BootEnv {
   LOADER: WorkerLoader;
   ADMIN_TOKEN?: string;
   WEBAUTHN_RP_ID?: string;
+  AI?: Ai;
 }
 
 export interface PublicUser {
@@ -1004,6 +1006,12 @@ export class Boot extends DurableObject<BootEnv> {
     const body = input.body.trim().slice(0, 4000);
     if (!body) return { ok: false, status: 400, error: "POST a non-empty plain-text question." };
     const conversation = input.conversation ?? crypto.randomUUID().replace(/-/g, "");
+    const priorMessages = input.conversation ? (await this.getInboxThread(appId, conversation)) ?? [] : [];
+    const live = await this.getLiveVersion(appId);
+    const files = (await this.getFileBodies(appId, live.id)) ?? {};
+    const fallbackReply = await this.buildInboxReply(appId, body);
+    const fabricPrefix = appId === "workbench" ? "/_fabric" : `/demos/${appId}/_fabric`;
+
     this.ctx.storage.sql.exec(
       "INSERT INTO inbox_messages (app_id, conversation, author, body, at) VALUES (?, ?, 'them', ?, ?)",
       appId,
@@ -1011,7 +1019,16 @@ export class Boot extends DurableObject<BootEnv> {
       body,
       Date.now(),
     );
-    const reply = await this.buildInboxReply(appId, body);
+    const { reply } = await generateInboxReply({
+      ai: this.env.AI,
+      appName: appId,
+      fabricPrefix,
+      version: live.id,
+      files,
+      history: priorMessages,
+      question: body,
+      fallbackReply,
+    });
     this.ctx.storage.sql.exec(
       "INSERT INTO inbox_messages (app_id, conversation, author, body, at) VALUES (?, ?, 'agent', ?, ?)",
       appId,
