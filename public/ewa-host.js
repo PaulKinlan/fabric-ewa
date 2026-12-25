@@ -1,0 +1,615 @@
+// Minimal clean-room Extensible Web Apps host kernel + Fabric inspector.
+// Runs each plugin inside its own isolated Web Worker via blob URL, enforces
+// manifest permissions on every message, renders declarative node trees safely
+// with createElement + textContent, and promotes local plugins to Fabric PRs.
+
+const params = new URLSearchParams(window.location.search);
+if (params.get("embed") === "1") {
+  document.body.classList.add("is-embed");
+}
+
+function postHeight() {
+  if (window.parent === window) return;
+  window.parent.postMessage({ type: "aifocus:lab-height", height: Math.ceil(document.documentElement.scrollHeight) }, "*");
+}
+
+if (window.parent !== window && typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => postHeight()).observe(document.body);
+}
+
+const ALLOWED_TAGS = new Set(["div", "section", "h3", "h4", "p", "span", "strong", "ul", "li", "button", "form", "input", "select", "option", "pre", "code"]);
+const ALLOWED_ATTRS = new Set(["class", "type", "name", "value", "placeholder", "required", "data-action"]);
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "className") node.className = v;
+    else if (k === "textContent") node.textContent = v;
+    else if (k === "hidden") node.hidden = Boolean(v);
+    else node.setAttribute(k, String(v));
+  }
+  for (const c of children) {
+    if (typeof c === "string") node.appendChild(document.createTextNode(c));
+    else if (c) node.appendChild(c);
+  }
+  return node;
+}
+
+function clearNode(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+const traceLog = document.getElementById("trace-log");
+function logTrace(text, kind = "") {
+  const line = el("div", { className: kind ? `trace-line ${kind}` : "trace-line", textContent: `[${new Date().toISOString().slice(11, 19)}] ${text}` });
+  traceLog.prepend(line);
+  while (traceLog.children.length > 40) traceLog.removeChild(traceLog.lastChild);
+}
+document.getElementById("clear-trace-btn").addEventListener("click", () => clearNode(traceLog));
+
+// Runtime injected ahead of plugin code inside each isolated Web Worker.
+const WORKER_BOOTSTRAP = `
+let __nextId = 1;
+const __pending = new Map();
+const __handlers = new Map();
+let __actionHandler = null;
+
+function __call(service, op, arg) {
+  return new Promise((resolve, reject) => {
+    const id = __nextId++;
+    __pending.set(id, { resolve, reject });
+    self.postMessage({ type: "call", id, service, op, arg });
+  });
+}
+
+const __ctx = {
+  ui: {
+    render(slot, tree) {
+      self.postMessage({ type: "render", slot, tree });
+    },
+    onAction(fn) {
+      __actionHandler = fn;
+    }
+  },
+  items: {
+    list() { return __call("items", "list"); },
+    add(item) { return __call("items", "add", item); },
+    toggle(id, done) { return __call("items", "toggle", { id, done }); },
+    remove(id) { return __call("items", "remove", { id }); }
+  },
+  theme: {
+    set(tokens) { return __call("theme", "set", tokens); }
+  },
+  on(event, fn) {
+    if (!__handlers.has(event)) __handlers.set(event, []);
+    __handlers.get(event).push(fn);
+  },
+  emit(event, payload) {
+    self.postMessage({ type: "emit", event, payload });
+  }
+};
+
+self.onmessage = async (ev) => {
+  const msg = ev.data || {};
+  if (msg.type === "reply") {
+    const entry = __pending.get(msg.id);
+    if (!entry) return;
+    __pending.delete(msg.id);
+    if (msg.ok) entry.resolve(msg.value);
+    else entry.reject(new Error(msg.error || "Denied"));
+    return;
+  }
+  if (msg.type === "event") {
+    for (const fn of __handlers.get(msg.event) || []) {
+      try { await fn(msg.payload); } catch (err) { self.postMessage({ type: "error", error: String(err) }); }
+    }
+    return;
+  }
+  if (msg.type === "action" && __actionHandler) {
+    try { await __actionHandler(msg.action, msg.value); } catch (err) { self.postMessage({ type: "error", error: String(err) }); }
+    return;
+  }
+};
+`;
+
+function renderSafeTree(spec, pluginId, worker) {
+  if (!spec || typeof spec !== "object") return null;
+  const tag = String(spec.tag || "").toLowerCase();
+  if (!ALLOWED_TAGS.has(tag)) return null;
+  const node = document.createElement(tag);
+  if (spec.attrs && typeof spec.attrs === "object") {
+    for (const [k, v] of Object.entries(spec.attrs)) {
+      if (!ALLOWED_ATTRS.has(k)) continue;
+      if (k === "required") {
+        if (v) node.required = true;
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (typeof spec.text === "string") {
+    node.textContent = spec.text;
+  }
+  if (Array.isArray(spec.children)) {
+    for (const childSpec of spec.children) {
+      const child = renderSafeTree(childSpec, pluginId, worker);
+      if (child) node.appendChild(child);
+    }
+  }
+  if (tag === "form" && node.dataset.action) {
+    node.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const fd = new FormData(node);
+      worker.postMessage({ type: "action", action: node.dataset.action, value: Object.fromEntries(fd.entries()) });
+    });
+  } else if (tag === "button" && node.dataset.action) {
+    node.addEventListener("click", () => {
+      worker.postMessage({ type: "action", action: node.dataset.action, value: null });
+    });
+  }
+  return node;
+}
+
+const state = {
+  version: 1,
+  linkedPlugins: [],
+  samples: [],
+  userPlugins: new Map(), // id -> { manifest, source, enabled }
+  workers: new Map(),     // id -> { worker, manifest, source, enabled, isUser }
+  mountedSlots: new Map(),// pluginId -> Set<element>
+  placedNodes: new Map(), // pluginId -> Map<slotName, element>
+  bus: new Map(),
+};
+
+function broadcastEvent(event, payload) {
+  for (const [id, entry] of state.workers.entries()) {
+    if (!entry.enabled) continue;
+    entry.worker.postMessage({ type: "event", event, payload });
+    void id;
+  }
+}
+
+function clearPluginUi(pluginId) {
+  for (const container of document.querySelectorAll(`[data-plugin-owner="${pluginId}"]`)) {
+    container.remove();
+  }
+}
+
+function stopPlugin(pluginId) {
+  const existing = state.workers.get(pluginId);
+  if (existing) {
+    existing.worker.terminate();
+    state.workers.delete(pluginId);
+  }
+  clearPluginUi(pluginId);
+}
+
+function parseManifestClient(source) {
+  const match = source.match(/export\s+const\s+manifest\s*=\s*\{/);
+  if (!match || match.index === undefined) return { ok: false, error: "Missing `export const manifest = { ... }`." };
+  const start = source.indexOf("{", match.index);
+  let depth = 0;
+  let quote = null;
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === "\\") { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") { quote = ch; continue; }
+    if (ch === "{") depth++;
+    if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        const raw = source.slice(start, i + 1);
+        try {
+          const obj = JSON.parse(raw);
+          if (!obj.id || !obj.name || !Array.isArray(obj.permissions)) {
+            return { ok: false, error: "Manifest requires id, name, and permissions array." };
+          }
+          return { ok: true, manifest: obj };
+        } catch (err) {
+          return { ok: false, error: `Manifest must be strict JSON: ${err.message}` };
+        }
+      }
+    }
+  }
+  return { ok: false, error: "Unterminated manifest object." };
+}
+
+function mountPluginView(manifest, slotName, tree, worker) {
+  const allowedSlot = Array.isArray(manifest.slots) && manifest.slots.includes(slotName);
+  const placeSpec = manifest.places && manifest.places[slotName];
+  if (!allowedSlot && !placeSpec) {
+    logTrace(`${manifest.id}: denied render into undeclared slot/place "${slotName}"`, "deny");
+    return;
+  }
+  const rendered = renderSafeTree(tree, manifest.id, worker);
+  if (!rendered) return;
+
+  const wrapperId = `plugin-${manifest.id}-${slotName}`;
+  const prev = document.getElementById(wrapperId);
+  if (prev) prev.remove();
+
+  const wrapper = el("div", { id: wrapperId, "data-plugin-owner": manifest.id }, [rendered]);
+
+  if (allowedSlot) {
+    const targetSlot = document.getElementById(`slot-${slotName}`);
+    if (!targetSlot) return;
+    targetSlot.appendChild(wrapper);
+  } else if (placeSpec) {
+    const anchor = document.querySelector(placeSpec.at);
+    if (!anchor) return;
+    if (placeSpec.put === "before") anchor.before(wrapper);
+    else if (placeSpec.put === "after") anchor.after(wrapper);
+    else anchor.appendChild(wrapper);
+  }
+  postHeight();
+}
+
+function startPlugin(manifest, source, isUser = false) {
+  stopPlugin(manifest.id);
+  const moduleCode = `${WORKER_BOOTSTRAP}\n${source}\nexport const __run = typeof default === "function" ? default : null;\n`;
+  // Transform `export default` into a callable binding inside the classic/module blob worker.
+  const runnable = source
+    .replace(/export\s+const\s+manifest\s*=/, "const manifest =")
+    .replace(/export\s+default\s+/, "const __pluginMain = ");
+  void moduleCode;
+  const blobSource = `${WORKER_BOOTSTRAP}\n${runnable}\nif (typeof __pluginMain === "function") __pluginMain(__ctx);\n`;
+  const url = URL.createObjectURL(new Blob([blobSource], { type: "text/javascript" }));
+  const worker = new Worker(url);
+  URL.revokeObjectURL(url);
+
+  const perms = new Set(manifest.permissions || []);
+
+  worker.onmessage = async (ev) => {
+    const msg = ev.data || {};
+    if (msg.type === "error") {
+      logTrace(`${manifest.id}: error — ${msg.error}`, "deny");
+      return;
+    }
+    if (msg.type === "render") {
+      if (!perms.has("ui")) {
+        logTrace(`${manifest.id}: denied ui render (missing "ui")`, "deny");
+        return;
+      }
+      mountPluginView(manifest, String(msg.slot || ""), msg.tree, worker);
+      return;
+    }
+    if (msg.type === "emit") {
+      logTrace(`${manifest.id}: emit ${msg.event}`, "ok");
+      broadcastEvent(String(msg.event || ""), msg.payload);
+      return;
+    }
+    if (msg.type === "call") {
+      const reply = (ok, value, error) => worker.postMessage({ type: "reply", id: msg.id, ok, value, error });
+      try {
+        if (msg.service === "items" && msg.op === "list") {
+          if (!perms.has("items:read")) {
+            logTrace(`${manifest.id}: denied items:read`, "deny");
+            return reply(false, null, "Permission denied: items:read");
+          }
+          const res = await fetch("/api/items");
+          const data = await res.json();
+          return reply(true, data.items || []);
+        }
+        if (msg.service === "items" && msg.op === "add") {
+          if (!perms.has("items:write")) {
+            logTrace(`${manifest.id}: denied items:write`, "deny");
+            return reply(false, null, "Permission denied: items:write");
+          }
+          const res = await fetch("/api/items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(msg.arg || {}),
+          });
+          const data = await res.json();
+          logTrace(`${manifest.id}: items.add -> HTTP ${res.status}`, res.ok ? "ok" : "deny");
+          broadcastEvent("items:changed", { op: "add" });
+          return reply(res.ok, data.item, data.error);
+        }
+        if (msg.service === "items" && msg.op === "toggle") {
+          if (!perms.has("items:write")) return reply(false, null, "Permission denied: items:write");
+          const res = await fetch(`/api/items/${Number(msg.arg.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ done: Boolean(msg.arg.done) }),
+          });
+          logTrace(`${manifest.id}: items.toggle #${msg.arg.id}`, res.ok ? "ok" : "deny");
+          broadcastEvent("items:changed", { op: "toggle" });
+          return reply(res.ok, true);
+        }
+        if (msg.service === "items" && msg.op === "remove") {
+          if (!perms.has("items:write")) return reply(false, null, "Permission denied: items:write");
+          const res = await fetch(`/api/items/${Number(msg.arg.id)}`, { method: "DELETE" });
+          logTrace(`${manifest.id}: items.remove #${msg.arg.id}`, res.ok ? "ok" : "deny");
+          broadcastEvent("items:changed", { op: "remove" });
+          return reply(res.ok, true);
+        }
+        if (msg.service === "theme" && msg.op === "set") {
+          if (!perms.has("theme")) {
+            logTrace(`${manifest.id}: denied theme.set`, "deny");
+            return reply(false, null, "Permission denied: theme");
+          }
+          const allowedVars = new Set(["--bg", "--surface", "--surface-2", "--fg", "--muted", "--line", "--accent", "--accent-fg"]);
+          for (const [k, v] of Object.entries(msg.arg || {})) {
+            if (allowedVars.has(k) && /^#[0-9a-fA-F]{3,8}$/.test(String(v))) {
+              document.documentElement.style.setProperty(k, String(v));
+            }
+          }
+          logTrace(`${manifest.id}: theme applied`, "ok");
+          return reply(true, true);
+        }
+        return reply(false, null, `Unknown service ${msg.service}.${msg.op}`);
+      } catch (err) {
+        return reply(false, null, String(err));
+      }
+    }
+  };
+
+  state.workers.set(manifest.id, { worker, manifest, source, enabled: true, isUser });
+  logTrace(`started worker "${manifest.id}" [${[...perms].join(", ")}]`, "ok");
+}
+
+// Drawers & UI controls
+const customizeDrawer = document.getElementById("customize-drawer");
+const fabricDrawer = document.getElementById("fabric-drawer");
+const customizeStatus = document.getElementById("customize-status");
+const editorEl = document.getElementById("custom-plugin-editor");
+
+document.getElementById("open-customize-btn").addEventListener("click", () => {
+  customizeDrawer.hidden = !customizeDrawer.hidden;
+  if (!customizeDrawer.hidden) fabricDrawer.hidden = true;
+  renderCustomizeLists();
+  postHeight();
+});
+
+document.getElementById("open-fabric-btn").addEventListener("click", () => {
+  fabricDrawer.hidden = !fabricDrawer.hidden;
+  if (!fabricDrawer.hidden) {
+    customizeDrawer.hidden = true;
+    loadFabricSource();
+    loadFabricPrs();
+    loadFabricData();
+  }
+  postHeight();
+});
+
+for (const btn of document.querySelectorAll("[data-close]")) {
+  btn.addEventListener("click", () => {
+    document.getElementById(btn.dataset.close).hidden = true;
+    postHeight();
+  });
+}
+
+function renderCustomizeLists() {
+  const linkedEl = document.getElementById("linked-plugins-list");
+  clearNode(linkedEl);
+  for (const p of state.linkedPlugins) {
+    const running = state.workers.has(p.manifest.id);
+    const btn = el("button", { type: "button", textContent: running ? "Disable" : "Enable" });
+    btn.addEventListener("click", async () => {
+      if (running) {
+        stopPlugin(p.manifest.id);
+        logTrace(`stopped "${p.manifest.id}"`);
+      } else {
+        const res = await fetch(`/app/plugins/${p.path.split("/").pop()}`);
+        startPlugin(p.manifest, await res.text(), false);
+      }
+      renderCustomizeLists();
+    });
+    linkedEl.appendChild(
+      el("div", { className: "plugin-row" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: `${p.manifest.name} (${p.manifest.id})` }),
+          btn,
+        ]),
+        el("p", { className: "muted-text", textContent: `permissions: [${p.manifest.permissions.join(", ")}] · ${p.path}` }),
+      ]),
+    );
+  }
+
+  const samplesEl = document.getElementById("sample-plugins-list");
+  clearNode(samplesEl);
+  for (const s of state.samples) {
+    const installed = state.workers.has(s.id);
+    const btn = el("button", { type: "button", className: installed ? "" : "primary", textContent: installed ? "Remove" : "Review & Add" });
+    btn.addEventListener("click", () => {
+      if (installed) {
+        stopPlugin(s.id);
+        renderCustomizeLists();
+      } else {
+        editorEl.value = s.source;
+        openReviewCard(s.source);
+      }
+    });
+    samplesEl.appendChild(
+      el("div", { className: "plugin-row" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: s.name }),
+          btn,
+        ]),
+        el("p", { className: "muted-text", textContent: s.description }),
+      ]),
+    );
+  }
+}
+
+let pendingReview = null;
+const reviewCard = document.getElementById("review-card");
+
+function openReviewCard(source) {
+  const parsed = parseManifestClient(source);
+  if (!parsed.ok) {
+    customizeStatus.textContent = parsed.error;
+    customizeStatus.className = "status-line err";
+    return;
+  }
+  pendingReview = { manifest: parsed.manifest, source };
+  document.getElementById("review-title").textContent = `Review: ${parsed.manifest.name} (${parsed.manifest.id})`;
+  document.getElementById("review-meta").textContent = `Requested permissions: [${parsed.manifest.permissions.join(", ")}]${parsed.manifest.slots ? ` · slots: [${parsed.manifest.slots.join(", ")}]` : ""}${parsed.manifest.places ? ` · places: ${Object.keys(parsed.manifest.places).join(", ")}` : ""}`;
+  document.getElementById("review-code").textContent = source.slice(0, 1200);
+  reviewCard.hidden = false;
+  postHeight();
+}
+
+document.getElementById("review-accept-btn").addEventListener("click", () => {
+  if (!pendingReview) return;
+  startPlugin(pendingReview.manifest, pendingReview.source, true);
+  customizeStatus.textContent = `Mounted "${pendingReview.manifest.id}" in an isolated Web Worker.`;
+  customizeStatus.className = "status-line ok";
+  reviewCard.hidden = true;
+  pendingReview = null;
+  renderCustomizeLists();
+});
+
+document.getElementById("review-cancel-btn").addEventListener("click", () => {
+  reviewCard.hidden = true;
+  pendingReview = null;
+  postHeight();
+});
+
+document.getElementById("preview-custom-btn").addEventListener("click", () => openReviewCard(editorEl.value));
+
+document.getElementById("promote-custom-btn").addEventListener("click", async () => {
+  const source = editorEl.value;
+  const parsed = parseManifestClient(source);
+  if (!parsed.ok) {
+    customizeStatus.textContent = parsed.error;
+    customizeStatus.className = "status-line err";
+    return;
+  }
+  const path = `client/plugins/${parsed.manifest.id}.js`;
+  customizeStatus.textContent = `Promoting ${path} to POST /_fabric/pull-requests…`;
+  const res = await fetch("/_fabric/pull-requests", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      note: `Promote local EWA plugin "${parsed.manifest.name}" (${parsed.manifest.id})`,
+      base: state.version,
+      changes: [{ path, new: source }],
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    customizeStatus.textContent = `PR failed (${res.status}): ${data.error}`;
+    customizeStatus.className = "status-line err";
+    return;
+  }
+  customizeStatus.textContent = `Queued Fabric PR #${data.id} for ${path}! Open Fabric Inspector -> Pull Requests & Trials to test it on a cloned Dynamic Worker facet.`;
+  customizeStatus.className = "status-line ok";
+  logTrace(`promoted ${path} -> Fabric PR #${data.id}`, "ok");
+});
+
+// Fabric Inspector tabs
+for (const btn of document.querySelectorAll("[data-ftab]")) {
+  btn.addEventListener("click", () => {
+    const target = btn.dataset.ftab;
+    for (const b of document.querySelectorAll("[data-ftab]")) b.setAttribute("aria-selected", b === btn ? "true" : "false");
+    for (const p of document.querySelectorAll("[data-fpanel]")) p.hidden = p.dataset.fpanel !== target;
+    postHeight();
+  });
+}
+
+async function loadFabricSource() {
+  const listEl = document.getElementById("fabric-file-list");
+  clearNode(listEl);
+  const res = await fetch("/_fabric/source/live");
+  const files = await res.json();
+  for (const [path, hash] of Object.entries(files)) {
+    const btn = el("button", { type: "button", className: "file-btn", textContent: path });
+    btn.addEventListener("click", async () => {
+      document.getElementById("fabric-file-path").textContent = path;
+      document.getElementById("fabric-file-hash").textContent = `sha256: ${hash}`;
+      const fRes = await fetch(`/_fabric/source/live/${path.split("/").map(encodeURIComponent).join("/")}`);
+      document.getElementById("fabric-file-body").textContent = await fRes.text();
+      postHeight();
+    });
+    listEl.appendChild(btn);
+  }
+}
+
+async function loadFabricPrs() {
+  const listEl = document.getElementById("fabric-pr-list");
+  clearNode(listEl);
+  const res = await fetch("/_fabric/pull-requests");
+  const data = await res.json();
+  const prs = data.pullRequests || [];
+  if (prs.length === 0) {
+    listEl.appendChild(el("p", { className: "muted-text", textContent: "No pull requests yet. Promote a plugin from Customize to create one." }));
+    return;
+  }
+  for (const pr of prs) {
+    const trialBox = el("pre", { hidden: !pr.lastTrial });
+    if (pr.lastTrial) trialBox.textContent = JSON.stringify(pr.lastTrial, null, 2);
+    const trialBtn = el("button", { type: "button", className: "primary", textContent: "Trial on Cloned Facet" });
+    trialBtn.hidden = !pr.changes;
+    trialBtn.addEventListener("click", async () => {
+      trialBtn.disabled = true;
+      trialBtn.textContent = "Trialing…";
+      const tRes = await fetch(`/_fabric/pull-requests/${pr.id}/trial`, { method: "POST" });
+      const tData = await tRes.json();
+      trialBox.hidden = false;
+      trialBox.textContent = JSON.stringify(tData, null, 2);
+      trialBtn.disabled = false;
+      trialBtn.textContent = "Re-run Facet Trial";
+      logTrace(`PR #${pr.id} trial: ok=${tData.ok}`, tData.ok ? "ok" : "deny");
+      postHeight();
+    });
+    listEl.appendChild(
+      el("div", { className: "queue-item" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
+          trialBtn,
+        ]),
+        el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}` }),
+        pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,
+        trialBox,
+      ]),
+    );
+  }
+  postHeight();
+}
+document.getElementById("refresh-prs-btn").addEventListener("click", loadFabricPrs);
+
+async function loadFabricData() {
+  const res = await fetch("/_fabric/data/live");
+  document.getElementById("fabric-data-body").textContent = JSON.stringify(await res.json(), null, 2);
+}
+
+let inboxConv = null;
+document.getElementById("fabric-inbox-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = document.getElementById("fabric-inbox-input");
+  const q = input.value.trim();
+  if (!q) return;
+  input.value = "";
+  const log = document.getElementById("fabric-inbox-log");
+  log.appendChild(el("div", { className: "msg", textContent: `You: ${q}` }));
+  const url = inboxConv ? `/_fabric/inbox/${inboxConv}` : "/_fabric/inbox";
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "text/plain" }, body: q });
+  const conv = res.headers.get("X-Fabric-Conversation");
+  if (conv) inboxConv = conv;
+  log.appendChild(el("div", { className: "msg", textContent: await res.text() }));
+  postHeight();
+});
+
+// Boot live app
+async function boot() {
+  const res = await fetch("/app/manifest");
+  const data = await res.json();
+  state.version = data.version;
+  state.linkedPlugins = data.plugins || [];
+  state.samples = data.samples || [];
+  document.getElementById("version-badge").textContent = `v${state.version}`;
+  if (state.samples[0]) editorEl.value = state.samples[0].source;
+
+  for (const p of state.linkedPlugins) {
+    const fileRes = await fetch(`/app/plugins/${p.path.split("/").pop()}`);
+    if (fileRes.ok) startPlugin(p.manifest, await fileRes.text(), false);
+  }
+  postHeight();
+}
+
+boot();
