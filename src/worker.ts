@@ -1,12 +1,17 @@
 import {
+  CHALLENGE_COOKIE_NAME,
   createOwnerSessionCookieValue,
+  formatClearCookie,
+  formatCookie,
   formatOwnerClearCookie,
   formatOwnerSetCookie,
   OWNER_COOKIE_NAME,
   parseCookie,
+  SESSION_COOKIE_NAME,
   verifyOwnerSessionCookieValue,
 } from "./auth.ts";
-import { Boot, type BootEnv, isValidAppId } from "./boot.ts";
+import { Boot, type BootEnv, isValidAppId, type PublicUser } from "./boot.ts";
+import { resolveRpConfig } from "./passkeys.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
 
 export { Boot };
@@ -101,41 +106,140 @@ async function readTextCapped(body: ReadableStream<Uint8Array> | null, maxBytes:
 interface OwnerAuthResult {
   ok: boolean;
   author: string;
-  mode: "token" | "cookie" | "local" | "locked" | "unconfigured";
+  mode: "passkey-owner" | "passkey-member" | "token" | "cookie" | "local" | "locked" | "unconfigured";
   configured: boolean;
+  user: PublicUser | null;
+  hasOwner: boolean;
+  userCount: number;
+  sessionId: string | null;
 }
 
-async function isOwnerAuthorized(request: Request, env: Env): Promise<OwnerAuthResult> {
-  const token = env.ADMIN_TOKEN;
-  if (token && token.length > 0) {
+function isSameOriginCsrfSafe(request: Request): boolean {
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") return true;
+  const originHeader = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  const expectedOrigin = new URL(request.url).origin;
+  const originOk = !originHeader || originHeader === expectedOrigin;
+  const siteOk = !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
+  return originOk && siteOk;
+}
+
+async function resolveAuthContext(
+  request: Request,
+  env: Env,
+  boot: DurableObjectStub<Boot>,
+): Promise<OwnerAuthResult> {
+  const cookieHeader = request.headers.get("cookie");
+  const sessionId = parseCookie(cookieHeader, SESSION_COOKIE_NAME);
+  const summary = await boot.getAuthSummary(sessionId);
+  const adminTokenSet = Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0);
+  const configured = summary.hasOwner || adminTokenSet;
+
+  // 1. Passkey session user
+  if (summary.user) {
+    const csrfOk = isSameOriginCsrfSafe(request);
+    if (summary.user.role === "owner" && csrfOk) {
+      return {
+        ok: true,
+        author: `@${summary.user.username}`,
+        mode: "passkey-owner",
+        configured: true,
+        user: summary.user,
+        hasOwner: summary.hasOwner,
+        userCount: summary.userCount,
+        sessionId,
+      };
+    }
+    return {
+      ok: false,
+      author: `@${summary.user.username}`,
+      mode: summary.user.role === "owner" ? "locked" : "passkey-member",
+      configured: true,
+      user: summary.user,
+      hasOwner: summary.hasOwner,
+      userCount: summary.userCount,
+      sessionId,
+    };
+  }
+
+  // 2. Headless ADMIN_TOKEN Bearer or legacy cookie (when configured)
+  if (env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0) {
     const auth = request.headers.get("authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (bearer && constantTimeEqual(bearer, token)) {
-      return { ok: true, author: "owner-token", mode: "token", configured: true };
+    if (bearer && constantTimeEqual(bearer, env.ADMIN_TOKEN)) {
+      return {
+        ok: true,
+        author: "owner-token",
+        mode: "token",
+        configured: true,
+        user: null,
+        hasOwner: summary.hasOwner,
+        userCount: summary.userCount,
+        sessionId: null,
+      };
     }
-    const cookieVal = parseCookie(request.headers.get("cookie"), OWNER_COOKIE_NAME);
-    if (cookieVal && (await verifyOwnerSessionCookieValue(cookieVal, token))) {
-      const method = request.method.toUpperCase();
-      const needsCsrfCheck = method !== "GET" && method !== "HEAD";
-      if (needsCsrfCheck) {
-        const originHeader = request.headers.get("origin");
-        const fetchSite = request.headers.get("sec-fetch-site");
-        const expectedOrigin = new URL(request.url).origin;
-        const originOk = !originHeader || originHeader === expectedOrigin;
-        const siteOk = !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
-        if (!originOk || !siteOk) {
-          return { ok: false, author: "", mode: "locked", configured: true };
-        }
-      }
-      return { ok: true, author: "owner-session", mode: "cookie", configured: true };
+    const cookieVal = parseCookie(cookieHeader, OWNER_COOKIE_NAME);
+    if (cookieVal && (await verifyOwnerSessionCookieValue(cookieVal, env.ADMIN_TOKEN)) && isSameOriginCsrfSafe(request)) {
+      return {
+        ok: true,
+        author: "owner-session",
+        mode: "cookie",
+        configured: true,
+        user: null,
+        hasOwner: summary.hasOwner,
+        userCount: summary.userCount,
+        sessionId: null,
+      };
     }
-    return { ok: false, author: "", mode: "locked", configured: true };
+    return {
+      ok: false,
+      author: "",
+      mode: "locked",
+      configured: true,
+      user: null,
+      hasOwner: summary.hasOwner,
+      userCount: summary.userCount,
+      sessionId: null,
+    };
   }
+
+  // 3. Local dev shortcut ONLY before any owner passkey account exists
   const host = new URL(request.url).hostname.toLowerCase();
-  if (host === "localhost" || host === "127.0.0.1") {
-    return { ok: true, author: "local-dev", mode: "local", configured: false };
+  if (!summary.hasOwner && (host === "localhost" || host === "127.0.0.1")) {
+    return {
+      ok: true,
+      author: "local-dev",
+      mode: "local",
+      configured: false,
+      user: null,
+      hasOwner: false,
+      userCount: summary.userCount,
+      sessionId: null,
+    };
   }
-  return { ok: false, author: "", mode: "unconfigured", configured: false };
+
+  return {
+    ok: false,
+    author: "",
+    mode: configured ? "locked" : "unconfigured",
+    configured,
+    user: null,
+    hasOwner: summary.hasOwner,
+    userCount: summary.userCount,
+    sessionId: null,
+  };
+}
+
+async function readJsonCapped(request: Request, maxBytes = 16_384): Promise<Record<string, unknown> | null> {
+  const raw = await readTextCapped(request.body, maxBytes);
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
 }
 
 function fabricPrefix(appId: string): string {
@@ -273,60 +377,247 @@ async function handleFabricRoute(
     return textRes(help, 200, { Vary: "Accept" });
   }
 
-  // Owner session auth endpoints (workbench root only)
-  if (appId === "workbench" && subPath === "/auth/status" && method === "GET") {
-    const auth = await isOwnerAuthorized(request, env);
-    return jsonRes({
-      configured: auth.configured,
-      authorized: auth.ok,
-      mode: auth.mode,
-      author: auth.author,
-    });
-  }
+  // Passkey & account auth endpoints (workbench root only)
+  if (appId === "workbench" && subPath.startsWith("/auth/")) {
+    const rp = resolveRpConfig(request.url, env.WEBAUTHN_RP_ID);
+    const isHttps = url.protocol === "https:";
+    const cookieHeader = request.headers.get("cookie");
+    const sessionId = parseCookie(cookieHeader, SESSION_COOKIE_NAME);
+    const challengeId = parseCookie(cookieHeader, CHALLENGE_COOKIE_NAME);
 
-  if (appId === "workbench" && subPath === "/auth/login" && method === "POST") {
-    if (!env.ADMIN_TOKEN) {
+    if (method !== "GET" && method !== "HEAD" && !isSameOriginCsrfSafe(request)) {
+      return jsonRes({ ok: false, error: "Cross-origin request rejected." }, 403);
+    }
+
+    if (subPath === "/auth/status" && method === "GET") {
+      const auth = await resolveAuthContext(request, env, boot);
+      return jsonRes({
+        configured: auth.configured,
+        authorized: auth.ok,
+        mode: auth.mode,
+        author: auth.author,
+        user: auth.user,
+        hasOwner: auth.hasOwner,
+        userCount: auth.userCount,
+        rpId: rp.rpId,
+        tokenConfigured: Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0),
+      });
+    }
+
+    if (subPath === "/auth/register/options" && method === "POST") {
+      const body = await readJsonCapped(request, 4096);
+      if (!body) return jsonRes({ ok: false, error: "Expected JSON body { username, displayName }." }, 400);
+      const res = await boot.startPasskeyRegistration({
+        username: String(body.username ?? ""),
+        displayName: String(body.displayName ?? ""),
+        rpId: rp.rpId,
+        origin: rp.origin,
+        rpName: rp.rpName,
+        senderKey: senderPrefix(request),
+      });
+      if (!res.ok || !res.challengeId || !res.optionsJson) return jsonRes(res, res.status);
       return jsonRes(
-        {
-          ok: false,
-          error: "ADMIN_TOKEN secret is not configured on this Worker. Run: npx wrangler secret put ADMIN_TOKEN",
-        },
-        503,
+        { ok: true, options: JSON.parse(res.optionsJson) },
+        200,
+        { "Set-Cookie": formatCookie(CHALLENGE_COOKIE_NAME, res.challengeId, isHttps, 300) },
       );
     }
-    const raw = await readTextCapped(request.body, 4096);
-    if (raw === null) return jsonRes({ ok: false, error: "Payload too large." }, 413);
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      const maybe = JSON.parse(raw);
-      if (maybe && typeof maybe === "object" && !Array.isArray(maybe)) parsed = maybe as Record<string, unknown>;
-    } catch {
-      return jsonRes({ ok: false, error: "Expected JSON body { token }." }, 400);
-    }
-    const supplied = parsed && typeof parsed.token === "string" ? parsed.token : "";
-    if (!supplied || !constantTimeEqual(supplied, env.ADMIN_TOKEN)) {
-      return jsonRes({ ok: false, error: "Invalid ADMIN_TOKEN." }, 403);
-    }
-    const cookieVal = await createOwnerSessionCookieValue(env.ADMIN_TOKEN);
-    const isHttps = url.protocol === "https:";
-    return jsonRes(
-      { ok: true, authorized: true, mode: "cookie", author: "owner-session" },
-      200,
-      { "Set-Cookie": formatOwnerSetCookie(cookieVal, isHttps) },
-    );
-  }
 
-  if (appId === "workbench" && subPath === "/auth/logout" && method === "POST") {
-    const isHttps = url.protocol === "https:";
-    return jsonRes(
-      { ok: true, authorized: false },
-      200,
-      { "Set-Cookie": formatOwnerClearCookie(isHttps) },
-    );
+    if (subPath === "/auth/register/verify" && method === "POST") {
+      if (!challengeId) return jsonRes({ ok: false, error: "Missing registration challenge cookie." }, 400);
+      const body = await readJsonCapped(request, 32_768);
+      if (!body) return jsonRes({ ok: false, error: "Invalid attestation payload." }, 400);
+      const res = await boot.finishPasskeyRegistration({
+        challengeId,
+        response: body,
+        userAgent: request.headers.get("user-agent"),
+        adminTokenSet: Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0),
+      });
+      const headers = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...BASE_HEADERS,
+      });
+      headers.append("Set-Cookie", formatClearCookie(CHALLENGE_COOKIE_NAME, isHttps));
+      if (res.ok && res.sessionId) {
+        headers.append("Set-Cookie", formatCookie(SESSION_COOKIE_NAME, res.sessionId, isHttps, 7 * 86400));
+      }
+      return new Response(
+        JSON.stringify(
+          res.ok
+            ? { ok: true, user: res.user, rpId: res.rpId }
+            : { ok: false, error: res.error ?? "Registration failed." },
+          null,
+          2,
+        ),
+        { status: res.status, headers },
+      );
+    }
+
+    if (subPath === "/auth/login/options" && method === "POST") {
+      const res = await boot.startPasskeyLogin({ rpId: rp.rpId, origin: rp.origin });
+      return jsonRes(
+        { ok: true, options: JSON.parse(res.optionsJson) },
+        200,
+        { "Set-Cookie": formatCookie(CHALLENGE_COOKIE_NAME, res.challengeId, isHttps, 300) },
+      );
+    }
+
+    if (subPath === "/auth/login/verify" && method === "POST") {
+      if (!challengeId) return jsonRes({ ok: false, error: "Missing sign-in challenge cookie." }, 400);
+      const body = await readJsonCapped(request, 32_768);
+      if (!body) return jsonRes({ ok: false, error: "Invalid assertion payload." }, 400);
+      const res = await boot.finishPasskeyLogin({ challengeId, response: body });
+      const headers = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...BASE_HEADERS,
+      });
+      headers.append("Set-Cookie", formatClearCookie(CHALLENGE_COOKIE_NAME, isHttps));
+      if (res.ok && res.sessionId) {
+        headers.append("Set-Cookie", formatCookie(SESSION_COOKIE_NAME, res.sessionId, isHttps, 7 * 86400));
+      }
+      return new Response(
+        JSON.stringify(
+          res.ok
+            ? { ok: true, user: res.user, rpId: res.rpId }
+            : { ok: false, error: res.error ?? "Sign-in failed." },
+          null,
+          2,
+        ),
+        { status: res.status, headers },
+      );
+    }
+
+    if (subPath === "/auth/login" && method === "POST") {
+      if (!env.ADMIN_TOKEN) {
+        return jsonRes(
+          {
+            ok: false,
+            error: "Use Passkey Sign In (ADMIN_TOKEN is not configured on this Worker).",
+          },
+          503,
+        );
+      }
+      const parsed = await readJsonCapped(request, 4096);
+      const supplied = parsed && typeof parsed.token === "string" ? parsed.token : "";
+      if (!supplied || !constantTimeEqual(supplied, env.ADMIN_TOKEN)) {
+        return jsonRes({ ok: false, error: "Invalid ADMIN_TOKEN." }, 403);
+      }
+      const cookieVal = await createOwnerSessionCookieValue(env.ADMIN_TOKEN);
+      return jsonRes(
+        { ok: true, authorized: true, mode: "cookie", author: "owner-session" },
+        200,
+        { "Set-Cookie": formatOwnerSetCookie(cookieVal, isHttps) },
+      );
+    }
+
+    if (subPath === "/auth/logout" && method === "POST") {
+      await boot.logoutSession(sessionId);
+      const headers = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...BASE_HEADERS,
+      });
+      headers.append("Set-Cookie", formatClearCookie(SESSION_COOKIE_NAME, isHttps));
+      headers.append("Set-Cookie", formatOwnerClearCookie(isHttps));
+      headers.append("Set-Cookie", formatClearCookie(CHALLENGE_COOKIE_NAME, isHttps));
+      return new Response(JSON.stringify({ ok: true, authorized: false }, null, 2), { status: 200, headers });
+    }
+
+    if (subPath === "/auth/credentials" && method === "GET") {
+      const res = await boot.listUserPasskeys(sessionId);
+      if (!res.ok || !res.user) return jsonRes({ ok: false, error: res.error ?? "Sign in required." }, res.status);
+      return jsonRes({
+        ok: true,
+        rpId: rp.rpId,
+        userId: res.user.id,
+        user: res.user,
+        credentials: res.credentials ?? [],
+      });
+    }
+
+    if (subPath === "/auth/credentials/options" && method === "POST") {
+      const res = await boot.startAddPasskey({
+        sessionId,
+        rpId: rp.rpId,
+        origin: rp.origin,
+        rpName: rp.rpName,
+      });
+      if (!res.ok || !res.challengeId || !res.optionsJson) return jsonRes(res, res.status);
+      return jsonRes(
+        { ok: true, options: JSON.parse(res.optionsJson) },
+        200,
+        { "Set-Cookie": formatCookie(CHALLENGE_COOKIE_NAME, res.challengeId, isHttps, 300) },
+      );
+    }
+
+    if (subPath === "/auth/credentials/verify" && method === "POST") {
+      if (!challengeId) return jsonRes({ ok: false, error: "Missing passkey challenge cookie." }, 400);
+      const body = await readJsonCapped(request, 32_768);
+      if (!body) return jsonRes({ ok: false, error: "Invalid attestation payload." }, 400);
+      const res = await boot.finishAddPasskey({
+        sessionId,
+        challengeId,
+        response: body,
+        userAgent: request.headers.get("user-agent"),
+      });
+      const headers = new Headers({
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        ...BASE_HEADERS,
+      });
+      headers.append("Set-Cookie", formatClearCookie(CHALLENGE_COOKIE_NAME, isHttps));
+      return new Response(JSON.stringify(res, null, 2), { status: res.status, headers });
+    }
+
+    const credMatch = subPath.match(/^\/auth\/credentials\/([A-Za-z0-9_-]+)$/);
+    if (credMatch) {
+      const credId = credMatch[1];
+      if (method === "PUT") {
+        const body = await readJsonCapped(request, 2048);
+        const res = await boot.renameUserPasskey(sessionId, credId, String(body?.name ?? ""));
+        return jsonRes(res, res.status);
+      }
+      if (method === "DELETE") {
+        const res = await boot.deleteUserPasskey(sessionId, credId);
+        return jsonRes(res, res.status);
+      }
+    }
+
+    if (subPath === "/auth/profile" && method === "PUT") {
+      const body = await readJsonCapped(request, 2048);
+      if (!body) return jsonRes({ ok: false, error: "Expected JSON body." }, 400);
+      const res = await boot.updateUserProfile(sessionId, {
+        username: typeof body.username === "string" ? body.username : undefined,
+        displayName: typeof body.displayName === "string" ? body.displayName : undefined,
+      });
+      if (!res.ok || !res.user) return jsonRes(res, res.status);
+      return jsonRes({ ok: true, user: res.user, rpId: rp.rpId, userId: res.user.id });
+    }
+
+    if (subPath === "/auth/users" && method === "GET") {
+      const auth = await resolveAuthContext(request, env, boot);
+      if (!auth.ok) return jsonRes({ ok: false, error: "Owner access required." }, 403);
+      return jsonRes({ ok: true, users: await boot.listAllUsers() });
+    }
+
+    const userRoleMatch = subPath.match(/^\/auth\/users\/([A-Za-z0-9_-]+)\/role$/);
+    if (userRoleMatch && method === "PUT") {
+      const auth = await resolveAuthContext(request, env, boot);
+      if (!auth.ok) return jsonRes({ ok: false, error: "Owner access required." }, 403);
+      const body = await readJsonCapped(request, 1024);
+      const role = body?.role === "owner" ? "owner" : body?.role === "member" ? "member" : null;
+      if (!role) return jsonRes({ ok: false, error: "Role must be 'owner' or 'member'." }, 400);
+      const res = await boot.setUserRole(userRoleMatch[1], role);
+      return jsonRes(res, res.status);
+    }
+
+    return jsonRes({ ok: false, error: "Auth endpoint not found." }, 404);
   }
 
   if (subPath === "/versions" && method === "GET") {
-    const owner = await isOwnerAuthorized(request, env);
+    const owner = await resolveAuthContext(request, env, boot);
     return jsonRes(await boot.listVersions(appId, owner.ok));
   }
 
@@ -405,7 +696,14 @@ async function handleFabricRoute(
       const base = parsed && typeof parsed.base === "number" && Number.isInteger(parsed.base) ? parsed.base : live.id;
       const note = parsed && typeof parsed.note === "string" ? parsed.note : raw;
       const changes = parsed && Array.isArray(parsed.changes) ? parsed.changes : undefined;
-      const res = await boot.createPullRequest(appId, { base, note, changes, senderKey: senderPrefix(request) });
+      const auth = await resolveAuthContext(request, env, boot);
+      const res = await boot.createPullRequest(appId, {
+        base,
+        note,
+        author: auth.user ? `@${auth.user.username}` : undefined,
+        changes,
+        senderKey: senderPrefix(request),
+      });
       if (res.ok && res.id && res.kind === "patch") {
         const enriched = {
           ...res,
@@ -431,8 +729,8 @@ async function handleFabricRoute(
 
   const mergeMatch = subPath.match(/^\/pull-requests\/(\d+)\/merge$/);
   if (mergeMatch && method === "POST") {
-    const owner = await isOwnerAuthorized(request, env);
-    if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Sign in via Owner Sign In, send Bearer ADMIN_TOKEN, or run locally via wrangler dev." }, 403);
+    const owner = await resolveAuthContext(request, env, boot);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Sign in with an owner Passkey account (or send Bearer ADMIN_TOKEN)." }, 403);
     const res = await boot.mergePullRequest(appId, Number(mergeMatch[1]), owner.author);
     return jsonRes(res, res.status);
   }
@@ -466,8 +764,8 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/source" && method === "POST") {
-    const owner = await isOwnerAuthorized(request, env);
-    if (!owner.ok) return jsonRes({ error: "Owner authentication required. Set ADMIN_TOKEN secret or run locally via wrangler dev." }, 403);
+    const owner = await resolveAuthContext(request, env, boot);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required. Sign in with an owner Passkey account or send Bearer ADMIN_TOKEN." }, 403);
     const payload = (await request.json()) as { base?: number; note?: string; files?: Record<string, string>; changes?: unknown[] };
     const live = await boot.getLiveVersion(appId);
     const res = await boot.publishVersion(appId, {
@@ -481,7 +779,7 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/undo" && method === "POST") {
-    const owner = await isOwnerAuthorized(request, env);
+    const owner = await resolveAuthContext(request, env, boot);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required." }, 403);
     const payload = (await request.json()) as { version?: number };
     const res = await boot.undoVersion(appId, Number(payload.version), owner.author);
@@ -489,7 +787,7 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/mcp" && method === "POST") {
-    const owner = await isOwnerAuthorized(request, env);
+    const owner = await resolveAuthContext(request, env, boot);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required for MCP." }, 403);
     const payload = (await request.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
     return jsonRes(await boot.handleMcp(appId, payload, owner.author));

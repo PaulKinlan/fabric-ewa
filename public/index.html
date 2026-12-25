@@ -23,6 +23,7 @@
           <a href="/_fabric/fork" target="_blank" rel="noopener">fork</a>
           <button type="button" id="open-customize-btn" class="primary">Customize</button>
           <button type="button" id="open-fabric-btn">Fabric Inspector</button>
+          <button type="button" id="open-account-btn">Sign In</button>
         </div>
       </div>
       <p class="subtitle">Server state runs inside a <strong>Fabric Dynamic Worker</strong> with a SQLite facet. UI features run inside <strong>EWA Web Worker plugins</strong> gated by manifests. Customize locally, then click <strong>Promote to Fabric PR</strong> and trial it on a cloned facet.</p>
@@ -126,15 +127,10 @@
       <div data-fpanel="prs" hidden>
         <div class="owner-auth-bar">
           <div class="row-actions">
-            <span id="owner-auth-badge" class="pill">Owner: checking…</span>
-            <button type="button" id="owner-signin-toggle-btn" class="small-btn" hidden>Owner Sign In</button>
-            <button type="button" id="owner-signout-btn" class="small-btn" hidden>Sign Out</button>
+            <span id="owner-auth-badge" class="pill">Checking account…</span>
+            <button type="button" id="open-account-from-prs-btn" class="small-btn">Account / Passkey</button>
             <button type="button" id="refresh-prs-btn" class="small-btn">Refresh PRs</button>
           </div>
-          <form id="owner-auth-form" class="row-form" hidden>
-            <input id="owner-token-input" type="password" autocomplete="current-password" placeholder="Enter ADMIN_TOKEN (stored as HttpOnly cookie)">
-            <button type="submit" class="primary">Sign In</button>
-          </form>
           <div id="owner-auth-status" class="status-line" aria-live="polite"></div>
         </div>
         <div id="fabric-pr-list" class="queue-list"></div>
@@ -152,6 +148,81 @@
           <button type="submit" class="primary">Send</button>
         </form>
       </div>
+    </section>
+
+    <section id="account-drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <h2>Account &amp; Passkeys</h2>
+        <button type="button" data-close="account-drawer">Close</button>
+      </div>
+
+      <div id="account-signed-out">
+        <p id="owner-claim-notice" class="alert-banner" hidden>No owner account exists yet — the first Passkey account created here automatically becomes the Owner.</p>
+        <p id="passkey-cap-notice" class="muted-text" hidden>This browser does not report platform passkey support. You can still attach a hardware security key if supported.</p>
+
+        <div class="auth-grid">
+          <form id="passkey-login-form" class="auth-card">
+            <h3>Sign In with Passkey</h3>
+            <p class="muted-text">Use a saved passkey on this device, password manager, or security key.</p>
+            <label for="passkey-login-username">Username (optional for passkey autofill)</label>
+            <input id="passkey-login-username" name="username" type="text" autocomplete="username webauthn" placeholder="your-username">
+            <button type="submit" id="passkey-login-btn" class="primary">Sign in with Passkey</button>
+          </form>
+
+          <form id="passkey-register-form" class="auth-card">
+            <h3>Create Account</h3>
+            <p class="muted-text">No password required. Your PRs will be attributed to <code>@username</code>.</p>
+            <label for="passkey-reg-username">Username</label>
+            <input id="passkey-reg-username" name="username" type="text" required minlength="2" maxlength="32" autocomplete="username" placeholder="paul">
+            <label for="passkey-reg-display">Display name</label>
+            <input id="passkey-reg-display" name="displayName" type="text" maxlength="64" autocomplete="name" placeholder="Paul Kinlan">
+            <button type="submit" id="passkey-register-btn" class="primary">Create Account with Passkey</button>
+          </form>
+        </div>
+      </div>
+
+      <div id="account-signed-in" hidden>
+        <div class="row-actions">
+          <strong id="account-user-heading">@user</strong>
+          <span id="account-role-badge" class="pill">member</span>
+          <button type="button" id="account-signout-btn" class="small-btn">Sign Out</button>
+        </div>
+
+        <form id="account-profile-form" class="auth-card">
+          <h3>Profile</h3>
+          <div class="row-form">
+            <label class="field-col">
+              <span>Username</span>
+              <input id="account-profile-username" type="text" required minlength="2" maxlength="32">
+            </label>
+            <label class="field-col">
+              <span>Display name</span>
+              <input id="account-profile-display" type="text" required maxlength="64">
+            </label>
+          </div>
+          <div class="row-actions">
+            <button type="submit">Save Profile</button>
+          </div>
+        </form>
+
+        <div class="auth-card">
+          <div class="plugin-row-top">
+            <h3>Registered Passkeys</h3>
+            <button type="button" id="add-passkey-btn" class="primary small-btn">+ Add Passkey</button>
+          </div>
+          <div id="passkey-list" class="plugin-list"></div>
+        </div>
+
+        <div id="owner-users-card" class="auth-card" hidden>
+          <div class="plugin-row-top">
+            <h3>Accounts &amp; Roles (Owner)</h3>
+            <button type="button" id="refresh-users-btn" class="small-btn">Refresh</button>
+          </div>
+          <div id="owner-users-list" class="plugin-list"></div>
+        </div>
+      </div>
+
+      <div id="account-status" class="status-line" aria-live="polite"></div>
     </section>
 
     <section class="gallery-section" aria-labelledby="gallery-heading">

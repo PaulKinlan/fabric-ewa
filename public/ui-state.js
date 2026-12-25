@@ -33,8 +33,8 @@ export function parseUiState(search) {
   if (inspect.length > 0) {
     return { embed, drawer: "fabric", inspectApp: inspect, tab, file, pr };
   }
-  if (drawerParam === "customize") {
-    return { embed, drawer: "customize", inspectApp: "workbench", tab: "source", file: null, pr: null };
+  if (drawerParam === "customize" || drawerParam === "account") {
+    return { embed, drawer: drawerParam, inspectApp: "workbench", tab: "source", file: null, pr: null };
   }
   if (drawerParam === "fabric") {
     return { embed, drawer: "fabric", inspectApp: "workbench", tab, file, pr };
@@ -44,15 +44,15 @@ export function parseUiState(search) {
 
 /**
  * Serializes UI state into a canonical relative URL path + query string.
- * @param {{ embed?: boolean, drawer?: "customize" | "fabric" | null, inspectApp?: string, tab?: string, file?: string | null, pr?: number | null }} uiState
+ * @param {{ embed?: boolean, drawer?: "customize" | "fabric" | "account" | null, inspectApp?: string, tab?: string, file?: string | null, pr?: number | null }} uiState
  * @param {string} [pathname]
  */
 export function buildUiUrl(uiState, pathname = "/") {
   const params = new URLSearchParams();
   if (uiState.embed) params.set("embed", "1");
 
-  if (uiState.drawer === "customize") {
-    params.set("drawer", "customize");
+  if (uiState.drawer === "customize" || uiState.drawer === "account") {
+    params.set("drawer", uiState.drawer);
   } else if (uiState.drawer === "fabric") {
     const app = (uiState.inspectApp ?? "workbench").trim() || "workbench";
     const tab = normalizeTab(uiState.tab);

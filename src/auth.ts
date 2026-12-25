@@ -1,6 +1,8 @@
 import { constantTimeEqual } from "./protocol.ts";
 
 export const OWNER_COOKIE_NAME = "fabric_owner";
+export const SESSION_COOKIE_NAME = "fabric_session";
+export const CHALLENGE_COOKIE_NAME = "fabric_challenge";
 const SESSION_PREFIX = "fabric-ewa-owner-session-v1:";
 const DEFAULT_TTL_MS = 86_400_000;
 const textEncoder = new TextEncoder();
@@ -60,10 +62,18 @@ export function parseCookie(cookieHeader: string | null, name: string): string |
   return null;
 }
 
+export function formatCookie(name: string, value: string, isHttps: boolean, maxAgeSeconds: number): string {
+  return `${name}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${isHttps ? "; Secure" : ""}`;
+}
+
+export function formatClearCookie(name: string, isHttps: boolean): string {
+  return `${name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${isHttps ? "; Secure" : ""}`;
+}
+
 export function formatOwnerSetCookie(value: string, isHttps: boolean, maxAgeSeconds = 86400): string {
-  return `${OWNER_COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${isHttps ? "; Secure" : ""}`;
+  return formatCookie(OWNER_COOKIE_NAME, value, isHttps, maxAgeSeconds);
 }
 
 export function formatOwnerClearCookie(isHttps: boolean): string {
-  return `${OWNER_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0${isHttps ? "; Secure" : ""}`;
+  return formatClearCookie(OWNER_COOKIE_NAME, isHttps);
 }

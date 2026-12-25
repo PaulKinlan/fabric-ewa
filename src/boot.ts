@@ -1,12 +1,46 @@
 import { DurableObject } from "cloudflare:workers";
+import { resolvePasskeyProviderName } from "./aaguid.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "./ewa-demos-seed.ts";
 import { wrapEwaServerPlugin } from "./ewa-server-plugin.ts";
+import {
+  createAuthenticationOptions,
+  createRegistrationOptions,
+  generateBase64UrlId,
+  normalizeUsername,
+  type UserVerificationLevel,
+  verifyPasskeyAssertion,
+  verifyPasskeyRegistration,
+} from "./passkeys.ts";
 import { applyChanges, parsePluginManifest, type PluginManifest, sha256Hex } from "./protocol.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
 
 export interface BootEnv {
   LOADER: WorkerLoader;
   ADMIN_TOKEN?: string;
+  WEBAUTHN_RP_ID?: string;
+}
+
+export interface PublicUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: "owner" | "member";
+  createdAt: number;
+}
+
+export interface PublicUserWithCount extends PublicUser {
+  passkeyCount: number;
+}
+
+export interface PublicPasskeyCredential {
+  id: string;
+  name: string;
+  aaguid: string;
+  deviceType: "singleDevice" | "multiDevice";
+  backedUp: boolean;
+  registeredAt: number;
+  lastUsedAt: number | null;
+  transports: string[];
 }
 
 interface FacetsApi {
@@ -22,6 +56,7 @@ export interface PullRequestRecord {
   base: number;
   kind: "prose" | "patch" | "source";
   note: string;
+  author: string | null;
   changes: unknown[] | null;
   previewDiff: string | null;
   status: string;
@@ -146,7 +181,53 @@ export class Boot extends DurableObject<BootEnv> {
         at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_rl_bucket_sender ON rate_limits (bucket, sender, at);
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member',
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS passkeys (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        public_key TEXT NOT NULL,
+        counter INTEGER NOT NULL DEFAULT 0,
+        device_type TEXT NOT NULL DEFAULT 'multiDevice',
+        backed_up INTEGER NOT NULL DEFAULT 0,
+        aaguid TEXT NOT NULL,
+        name TEXT NOT NULL,
+        transports_json TEXT NOT NULL DEFAULT '[]',
+        registered_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys (user_id);
+      CREATE TABLE IF NOT EXISTS auth_challenges (
+        id TEXT PRIMARY KEY,
+        flow TEXT NOT NULL,
+        challenge TEXT NOT NULL,
+        user_id TEXT,
+        username TEXT,
+        display_name TEXT,
+        rp_id TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        uv TEXT NOT NULL DEFAULT 'preferred',
+        algs_json TEXT,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
     `);
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN author TEXT");
+    } catch {
+      // Column already exists on migrated databases.
+    }
     this.schemaReady = true;
   }
 
@@ -667,13 +748,14 @@ export class Boot extends DurableObject<BootEnv> {
       base: number;
       kind: "prose" | "patch" | "source";
       note: string;
+      author: string | null;
       changes_json: string | null;
       preview_diff: string | null;
       status: string;
       last_trial_json: string | null;
       at: number;
     }>(
-      "SELECT id, app_id, base, kind, note, changes_json, preview_diff, status, last_trial_json, at FROM pull_requests WHERE app_id = ? ORDER BY id DESC LIMIT 20",
+      "SELECT id, app_id, base, kind, note, author, changes_json, preview_diff, status, last_trial_json, at FROM pull_requests WHERE app_id = ? ORDER BY id DESC LIMIT 20",
       appId,
     );
     return rows.map((r) => ({
@@ -682,6 +764,7 @@ export class Boot extends DurableObject<BootEnv> {
       base: r.base,
       kind: r.kind,
       note: r.note,
+      author: r.author ?? null,
       changes: r.changes_json ? JSON.parse(r.changes_json) : null,
       previewDiff: r.preview_diff,
       status: r.status,
@@ -693,6 +776,7 @@ export class Boot extends DurableObject<BootEnv> {
   async createPullRequest(appId: string, input: {
     base: number;
     note: string;
+    author?: string;
     changes?: unknown[];
     senderKey: string;
   }): Promise<{ ok: boolean; status: number; error?: string; id?: number; appId?: string; kind?: string; previewDiff?: string | null }> {
@@ -717,14 +801,16 @@ export class Boot extends DurableObject<BootEnv> {
 
     const cleanNote = input.note.trim().slice(0, 8000);
     if (!cleanNote) return { ok: false, status: 400, error: "Provide a non-empty pull request description." };
+    const cleanAuthor = input.author ? input.author.trim().slice(0, 64) : null;
 
     const [row] = this.sqlExec<{ id: number }>(
-      `INSERT INTO pull_requests (app_id, base, kind, note, changes_json, preview_diff, status, at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?) RETURNING id`,
+      `INSERT INTO pull_requests (app_id, base, kind, note, author, changes_json, preview_diff, status, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?) RETURNING id`,
       appId,
       input.base,
       kind,
       cleanNote,
+      cleanAuthor,
       changesJson,
       previewDiff,
       Date.now(),
@@ -1011,5 +1097,575 @@ export class Boot extends DurableObject<BootEnv> {
       return reply({ error: { code: -32601, message: `Unknown tool: ${name}` } });
     }
     return reply({ error: { code: -32601, message: `Unknown method: ${String(method)}` } });
+  }
+
+  private getSessionUser(sessionId: string | null): PublicUser | null {
+    this.ensureSchema();
+    const now = Date.now();
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
+    this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE expires_at <= ?", now);
+    if (!sessionId) return null;
+    const rows = this.sqlExec<{
+      id: string;
+      username: string;
+      display_name: string;
+      role: "owner" | "member";
+      created_at: number;
+    }>(
+      `SELECT u.id, u.username, u.display_name, u.role, u.created_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.id = ? AND s.expires_at > ?
+       LIMIT 1`,
+      sessionId,
+      now,
+    );
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      id: r.id,
+      username: r.username,
+      displayName: r.display_name,
+      role: r.role === "owner" ? "owner" : "member",
+      createdAt: r.created_at,
+    };
+  }
+
+  private createSessionForUser(userId: string): string {
+    const sessionId = generateBase64UrlId(32);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "INSERT INTO sessions (id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+      sessionId,
+      userId,
+      now,
+      now + 7 * DAY_MS,
+    );
+    return sessionId;
+  }
+
+  private consumeChallenge(challengeId: string, expectedFlow: string): {
+    challenge: string;
+    userId: string | null;
+    username: string | null;
+    displayName: string | null;
+    rpId: string;
+    origin: string;
+    uv: UserVerificationLevel;
+    algs: number[] | undefined;
+  } | null {
+    this.ensureSchema();
+    const now = Date.now();
+    const rows = this.sqlExec<{
+      challenge: string;
+      user_id: string | null;
+      username: string | null;
+      display_name: string | null;
+      rp_id: string;
+      origin: string;
+      uv: string;
+      algs_json: string | null;
+      expires_at: number;
+    }>(
+      "SELECT challenge, user_id, username, display_name, rp_id, origin, uv, algs_json, expires_at FROM auth_challenges WHERE id = ? AND flow = ? LIMIT 1",
+      challengeId,
+      expectedFlow,
+    );
+    this.ctx.storage.sql.exec("DELETE FROM auth_challenges WHERE id = ?", challengeId);
+    if (rows.length === 0 || rows[0].expires_at <= now) return null;
+    const r = rows[0];
+    return {
+      challenge: r.challenge,
+      userId: r.user_id,
+      username: r.username,
+      displayName: r.display_name,
+      rpId: r.rp_id,
+      origin: r.origin,
+      uv: r.uv === "required" ? "required" : "preferred",
+      algs: r.algs_json ? (JSON.parse(r.algs_json) as number[]) : undefined,
+    };
+  }
+
+  async getAuthSummary(sessionId: string | null): Promise<{
+    user: PublicUser | null;
+    hasOwner: boolean;
+    userCount: number;
+  }> {
+    this.ensureSchema();
+    const user = this.getSessionUser(sessionId);
+    const [{ owners }] = this.sqlExec<{ owners: number }>("SELECT count(*) AS owners FROM users WHERE role = 'owner'");
+    const [{ total }] = this.sqlExec<{ total: number }>("SELECT count(*) AS total FROM users");
+    return { user, hasOwner: owners > 0, userCount: total };
+  }
+
+  async startPasskeyRegistration(input: {
+    username: string;
+    displayName: string;
+    rpId: string;
+    origin: string;
+    rpName: string;
+    senderKey: string;
+  }): Promise<{ ok: boolean; status: number; error?: string; challengeId?: string; optionsJson?: string }> {
+    this.ensureSchema();
+    const allowed = await this.checkRateLimit("auth-reg", input.senderKey, 20, HOUR_MS, 200);
+    if (!allowed) return { ok: false, status: 429, error: "Too many registration attempts. Try again later." };
+    const username = normalizeUsername(input.username);
+    if (!username) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Username must be 2–32 chars (letters, numbers, ., _, -), starting with a letter or number.",
+      };
+    }
+    const existing = this.sqlExec<{ id: string }>("SELECT id FROM users WHERE username = ? LIMIT 1", username);
+    if (existing.length > 0) {
+      return { ok: false, status: 409, error: `Username "@${username}" is already taken.` };
+    }
+    const displayName = (input.displayName ?? "").trim().slice(0, 64) || username;
+    const userId = generateBase64UrlId(24);
+    const { options, userVerification, supportedAlgorithmIDs } = await createRegistrationOptions({
+      rpId: input.rpId,
+      rpName: input.rpName,
+      userId,
+      userName: username,
+      userDisplayName: displayName,
+      userVerification: "preferred",
+    });
+    const challengeId = generateBase64UrlId(24);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO auth_challenges (id, flow, challenge, user_id, username, display_name, rp_id, origin, uv, algs_json, expires_at)
+       VALUES (?, 'register', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      challengeId,
+      options.challenge,
+      userId,
+      username,
+      displayName,
+      input.rpId,
+      input.origin,
+      userVerification,
+      JSON.stringify(supportedAlgorithmIDs),
+      Date.now() + 5 * 60_000,
+    );
+    return { ok: true, status: 200, challengeId, optionsJson: JSON.stringify(options) };
+  }
+
+  async finishPasskeyRegistration(input: {
+    challengeId: string;
+    response: unknown;
+    userAgent?: string | null;
+    adminTokenSet: boolean;
+  }): Promise<{ ok: boolean; status: number; error?: string; user?: PublicUser; sessionId?: string; rpId?: string }> {
+    const ch = this.consumeChallenge(input.challengeId, "register");
+    if (!ch || !ch.userId || !ch.username) {
+      return { ok: false, status: 400, error: "Registration challenge expired or invalid." };
+    }
+    const verified = await verifyPasskeyRegistration({
+      response: input.response,
+      expectedChallenge: ch.challenge,
+      expectedOrigin: ch.origin,
+      expectedRpId: ch.rpId,
+      expectedUserVerification: ch.uv,
+      supportedAlgorithmIDs: ch.algs,
+    });
+    if (!verified.ok) {
+      return { ok: false, status: 400, error: verified.error };
+    }
+    const dupUser = this.sqlExec<{ id: string }>("SELECT id FROM users WHERE username = ? LIMIT 1", ch.username);
+    if (dupUser.length > 0) {
+      return { ok: false, status: 409, error: `Username "@${ch.username}" was claimed already.` };
+    }
+    const dupCred = this.sqlExec<{ id: string }>("SELECT id FROM passkeys WHERE id = ? LIMIT 1", verified.credentialId);
+    if (dupCred.length > 0) {
+      return { ok: false, status: 409, error: "This passkey is already registered." };
+    }
+    const [{ owners }] = this.sqlExec<{ owners: number }>("SELECT count(*) AS owners FROM users WHERE role = 'owner'");
+    const role: "owner" | "member" = owners === 0 && !input.adminTokenSet ? "owner" : "member";
+    const now = Date.now();
+    const displayName = ch.displayName || ch.username;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO users (id, username, display_name, role, created_at) VALUES (?, ?, ?, ?, ?)",
+      ch.userId,
+      ch.username,
+      displayName,
+      role,
+      now,
+    );
+    const name = resolvePasskeyProviderName(verified.aaguid, input.userAgent);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO passkeys (id, user_id, public_key, counter, device_type, backed_up, aaguid, name, transports_json, registered_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      verified.credentialId,
+      ch.userId,
+      verified.publicKeyBase64Url,
+      verified.counter,
+      verified.deviceType,
+      verified.backedUp ? 1 : 0,
+      verified.aaguid,
+      name,
+      JSON.stringify(verified.transports),
+      now,
+      now,
+    );
+    const sessionId = this.createSessionForUser(ch.userId);
+    return {
+      ok: true,
+      status: 201,
+      user: { id: ch.userId, username: ch.username, displayName, role, createdAt: now },
+      sessionId,
+      rpId: ch.rpId,
+    };
+  }
+
+  async startAddPasskey(input: {
+    sessionId: string | null;
+    rpId: string;
+    origin: string;
+    rpName: string;
+  }): Promise<{ ok: boolean; status: number; error?: string; challengeId?: string; optionsJson?: string }> {
+    const user = this.getSessionUser(input.sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in first to add a passkey." };
+    const existing = this.sqlExec<{ id: string; transports_json: string }>(
+      "SELECT id, transports_json FROM passkeys WHERE user_id = ?",
+      user.id,
+    );
+    const { options, userVerification, supportedAlgorithmIDs } = await createRegistrationOptions({
+      rpId: input.rpId,
+      rpName: input.rpName,
+      userId: user.id,
+      userName: user.username,
+      userDisplayName: user.displayName,
+      excludeCredentials: existing.map((c) => ({
+        id: c.id,
+        transports: JSON.parse(c.transports_json) as string[],
+      })),
+      userVerification: "preferred",
+    });
+    const challengeId = generateBase64UrlId(24);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO auth_challenges (id, flow, challenge, user_id, rp_id, origin, uv, algs_json, expires_at)
+       VALUES (?, 'add-passkey', ?, ?, ?, ?, ?, ?, ?)`,
+      challengeId,
+      options.challenge,
+      user.id,
+      input.rpId,
+      input.origin,
+      userVerification,
+      JSON.stringify(supportedAlgorithmIDs),
+      Date.now() + 5 * 60_000,
+    );
+    return { ok: true, status: 200, challengeId, optionsJson: JSON.stringify(options) };
+  }
+
+  async finishAddPasskey(input: {
+    sessionId: string | null;
+    challengeId: string;
+    response: unknown;
+    userAgent?: string | null;
+  }): Promise<{ ok: boolean; status: number; error?: string; credential?: PublicPasskeyCredential; rpId?: string }> {
+    const user = this.getSessionUser(input.sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in first to add a passkey." };
+    const ch = this.consumeChallenge(input.challengeId, "add-passkey");
+    if (!ch || ch.userId !== user.id) {
+      return { ok: false, status: 400, error: "Challenge expired or does not match current user." };
+    }
+    const verified = await verifyPasskeyRegistration({
+      response: input.response,
+      expectedChallenge: ch.challenge,
+      expectedOrigin: ch.origin,
+      expectedRpId: ch.rpId,
+      expectedUserVerification: ch.uv,
+      supportedAlgorithmIDs: ch.algs,
+    });
+    if (!verified.ok) return { ok: false, status: 400, error: verified.error };
+    const dupCred = this.sqlExec<{ id: string }>("SELECT id FROM passkeys WHERE id = ? LIMIT 1", verified.credentialId);
+    if (dupCred.length > 0) return { ok: false, status: 409, error: "This passkey is already registered." };
+    const now = Date.now();
+    const name = resolvePasskeyProviderName(verified.aaguid, input.userAgent);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO passkeys (id, user_id, public_key, counter, device_type, backed_up, aaguid, name, transports_json, registered_at, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      verified.credentialId,
+      user.id,
+      verified.publicKeyBase64Url,
+      verified.counter,
+      verified.deviceType,
+      verified.backedUp ? 1 : 0,
+      verified.aaguid,
+      name,
+      JSON.stringify(verified.transports),
+      now,
+      null,
+    );
+    return {
+      ok: true,
+      status: 201,
+      rpId: ch.rpId,
+      credential: {
+        id: verified.credentialId,
+        name,
+        aaguid: verified.aaguid,
+        deviceType: verified.deviceType,
+        backedUp: verified.backedUp,
+        registeredAt: now,
+        lastUsedAt: null,
+        transports: verified.transports,
+      },
+    };
+  }
+
+  async startPasskeyLogin(input: {
+    rpId: string;
+    origin: string;
+  }): Promise<{ ok: boolean; status: number; challengeId: string; optionsJson: string }> {
+    this.ensureSchema();
+    const { options, userVerification } = await createAuthenticationOptions({
+      rpId: input.rpId,
+      userVerification: "preferred",
+    });
+    const challengeId = generateBase64UrlId(24);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO auth_challenges (id, flow, challenge, rp_id, origin, uv, expires_at)
+       VALUES (?, 'login', ?, ?, ?, ?, ?)`,
+      challengeId,
+      options.challenge,
+      input.rpId,
+      input.origin,
+      userVerification,
+      Date.now() + 5 * 60_000,
+    );
+    return { ok: true, status: 200, challengeId, optionsJson: JSON.stringify(options) };
+  }
+
+  async finishPasskeyLogin(input: {
+    challengeId: string;
+    response: unknown;
+  }): Promise<{ ok: boolean; status: number; error?: string; user?: PublicUser; sessionId?: string; rpId?: string }> {
+    const ch = this.consumeChallenge(input.challengeId, "login");
+    if (!ch) return { ok: false, status: 400, error: "Sign-in challenge expired or invalid." };
+    const respObj = input.response && typeof input.response === "object" ? (input.response as { id?: unknown }) : null;
+    const credId = respObj && typeof respObj.id === "string" ? respObj.id : "";
+    if (!credId) return { ok: false, status: 400, error: "Missing credential ID." };
+    const credRows = this.sqlExec<{
+      id: string;
+      user_id: string;
+      public_key: string;
+      counter: number;
+      transports_json: string;
+    }>(
+      "SELECT id, user_id, public_key, counter, transports_json FROM passkeys WHERE id = ? LIMIT 1",
+      credId,
+    );
+    if (credRows.length === 0) {
+      return { ok: false, status: 404, error: "Passkey not recognized on this site." };
+    }
+    const cred = credRows[0];
+    const verified = await verifyPasskeyAssertion({
+      response: input.response,
+      expectedChallenge: ch.challenge,
+      expectedOrigin: ch.origin,
+      expectedRpId: ch.rpId,
+      expectedUserVerification: ch.uv,
+      credential: {
+        id: cred.id,
+        publicKeyBase64Url: cred.public_key,
+        counter: cred.counter,
+        transports: JSON.parse(cred.transports_json) as string[],
+      },
+    });
+    if (!verified.ok) return { ok: false, status: 401, error: verified.error };
+    const userRows = this.sqlExec<{
+      id: string;
+      username: string;
+      display_name: string;
+      role: "owner" | "member";
+      created_at: number;
+    }>("SELECT id, username, display_name, role, created_at FROM users WHERE id = ? LIMIT 1", cred.user_id);
+    if (userRows.length === 0) return { ok: false, status: 404, error: "Account not found." };
+    const u = userRows[0];
+    this.ctx.storage.sql.exec(
+      "UPDATE passkeys SET counter = ?, last_used_at = ? WHERE id = ?",
+      verified.newCounter,
+      Date.now(),
+      cred.id,
+    );
+    const sessionId = this.createSessionForUser(u.id);
+    return {
+      ok: true,
+      status: 200,
+      user: {
+        id: u.id,
+        username: u.username,
+        displayName: u.display_name,
+        role: u.role === "owner" ? "owner" : "member",
+        createdAt: u.created_at,
+      },
+      sessionId,
+      rpId: ch.rpId,
+    };
+  }
+
+  async logoutSession(sessionId: string | null): Promise<void> {
+    this.ensureSchema();
+    if (!sessionId) return;
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE id = ?", sessionId);
+  }
+
+  async listUserPasskeys(sessionId: string | null): Promise<{
+    ok: boolean;
+    status: number;
+    error?: string;
+    user?: PublicUser;
+    credentials?: PublicPasskeyCredential[];
+  }> {
+    const user = this.getSessionUser(sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in required." };
+    const rows = this.sqlExec<{
+      id: string;
+      name: string;
+      aaguid: string;
+      device_type: "singleDevice" | "multiDevice";
+      backed_up: number;
+      registered_at: number;
+      last_used_at: number | null;
+      transports_json: string;
+    }>(
+      "SELECT id, name, aaguid, device_type, backed_up, registered_at, last_used_at, transports_json FROM passkeys WHERE user_id = ? ORDER BY registered_at ASC",
+      user.id,
+    );
+    return {
+      ok: true,
+      status: 200,
+      user,
+      credentials: rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        aaguid: r.aaguid,
+        deviceType: r.device_type === "singleDevice" ? "singleDevice" : "multiDevice",
+        backedUp: r.backed_up === 1,
+        registeredAt: r.registered_at,
+        lastUsedAt: r.last_used_at,
+        transports: JSON.parse(r.transports_json) as string[],
+      })),
+    };
+  }
+
+  async renameUserPasskey(
+    sessionId: string | null,
+    credentialId: string,
+    name: string,
+  ): Promise<{ ok: boolean; status: number; error?: string }> {
+    const user = this.getSessionUser(sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in required." };
+    const clean = name.trim().slice(0, 64);
+    if (!clean) return { ok: false, status: 400, error: "Provide a non-empty passkey name." };
+    const rows = this.sqlExec<{ id: string }>(
+      "SELECT id FROM passkeys WHERE id = ? AND user_id = ? LIMIT 1",
+      credentialId,
+      user.id,
+    );
+    if (rows.length === 0) return { ok: false, status: 404, error: "Passkey not found." };
+    this.ctx.storage.sql.exec("UPDATE passkeys SET name = ? WHERE id = ? AND user_id = ?", clean, credentialId, user.id);
+    return { ok: true, status: 200 };
+  }
+
+  async deleteUserPasskey(
+    sessionId: string | null,
+    credentialId: string,
+  ): Promise<{ ok: boolean; status: number; error?: string }> {
+    const user = this.getSessionUser(sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in required." };
+    const all = this.sqlExec<{ id: string }>("SELECT id FROM passkeys WHERE user_id = ?", user.id);
+    if (!all.some((r) => r.id === credentialId)) {
+      return { ok: false, status: 404, error: "Passkey not found." };
+    }
+    if (all.length <= 1) {
+      return { ok: false, status: 400, error: "Add another passkey before deleting your last one." };
+    }
+    this.ctx.storage.sql.exec("DELETE FROM passkeys WHERE id = ? AND user_id = ?", credentialId, user.id);
+    return { ok: true, status: 200 };
+  }
+
+  async updateUserProfile(
+    sessionId: string | null,
+    input: { username?: string; displayName?: string },
+  ): Promise<{ ok: boolean; status: number; error?: string; user?: PublicUser }> {
+    const user = this.getSessionUser(sessionId);
+    if (!user) return { ok: false, status: 401, error: "Sign in required." };
+    let nextUsername = user.username;
+    if (typeof input.username === "string" && input.username.trim() !== "") {
+      const normalized = normalizeUsername(input.username);
+      if (!normalized) {
+        return {
+          ok: false,
+          status: 400,
+          error: "Username must be 2–32 chars (letters, numbers, ., _, -), starting with a letter or number.",
+        };
+      }
+      if (normalized !== user.username) {
+        const dup = this.sqlExec<{ id: string }>("SELECT id FROM users WHERE username = ? LIMIT 1", normalized);
+        if (dup.length > 0) return { ok: false, status: 409, error: `Username "@${normalized}" is already taken.` };
+      }
+      nextUsername = normalized;
+    }
+    const nextDisplay =
+      typeof input.displayName === "string" && input.displayName.trim().length > 0
+        ? input.displayName.trim().slice(0, 64)
+        : user.displayName;
+    this.ctx.storage.sql.exec(
+      "UPDATE users SET username = ?, display_name = ? WHERE id = ?",
+      nextUsername,
+      nextDisplay,
+      user.id,
+    );
+    return {
+      ok: true,
+      status: 200,
+      user: { ...user, username: nextUsername, displayName: nextDisplay },
+    };
+  }
+
+  async listAllUsers(): Promise<PublicUserWithCount[]> {
+    this.ensureSchema();
+    const rows = this.sqlExec<{
+      id: string;
+      username: string;
+      display_name: string;
+      role: "owner" | "member";
+      created_at: number;
+      passkey_count: number;
+    }>(
+      `SELECT u.id, u.username, u.display_name, u.role, u.created_at,
+              (SELECT count(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
+       FROM users u
+       ORDER BY u.created_at ASC`,
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      username: r.username,
+      displayName: r.display_name,
+      role: r.role === "owner" ? "owner" : "member",
+      createdAt: r.created_at,
+      passkeyCount: r.passkey_count,
+    }));
+  }
+
+  async setUserRole(
+    targetUserId: string,
+    role: "owner" | "member",
+  ): Promise<{ ok: boolean; status: number; error?: string }> {
+    this.ensureSchema();
+    const rows = this.sqlExec<{ id: string; role: string }>(
+      "SELECT id, role FROM users WHERE id = ? LIMIT 1",
+      targetUserId,
+    );
+    if (rows.length === 0) return { ok: false, status: 404, error: "User not found." };
+    if (role === "member" && rows[0].role === "owner") {
+      const [{ owners }] = this.sqlExec<{ owners: number }>("SELECT count(*) AS owners FROM users WHERE role = 'owner'");
+      if (owners <= 1) {
+        return { ok: false, status: 400, error: "Cannot demote the last remaining owner." };
+      }
+    }
+    this.ctx.storage.sql.exec("UPDATE users SET role = ? WHERE id = ?", role, targetUserId);
+    return { ok: true, status: 200 };
   }
 }

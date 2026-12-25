@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolvePasskeyProviderName, ZERO_AAGUID } from "../src/aaguid.ts";
 import {
   createOwnerSessionCookieValue,
   formatOwnerClearCookie,
@@ -11,6 +12,13 @@ import {
   parseCookie,
   verifyOwnerSessionCookieValue,
 } from "../src/auth.ts";
+import {
+  createAuthenticationOptions,
+  createRegistrationOptions,
+  generateBase64UrlId,
+  isValidBase64Url,
+  normalizeUsername,
+} from "../src/passkeys.ts";
 import { buildUiUrl, parseUiState } from "../public/ui-state.js";
 import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
@@ -70,8 +78,8 @@ test("sha256Hex returns standard digest", async () => {
   assert.equal(await sha256Hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
 });
 
-test("public/ewa-host.js, public/fabric-embed.js, and public/ui-state.js contain zero unsafe HTML injection sinks", () => {
-  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js", "public/ui-state.js"]) {
+test("public/ewa-host.js, public/fabric-embed.js, public/ui-state.js, and public/passkey-auth.js contain zero unsafe HTML injection sinks", () => {
+  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js", "public/ui-state.js", "public/passkey-auth.js"]) {
     const src = fs.readFileSync(path.join(root, rel), "utf8");
     assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `Unsafe sink in ${rel}`);
   }
@@ -178,6 +186,50 @@ test("ui-state parses and serializes deep links cleanly", () => {
   const badState = parseUiState("?inspect=survey&tab=bogus&pr=abc");
   assert.equal(badState.tab, "source");
   assert.equal(badState.pr, null);
+
+  const acctState = parseUiState("?drawer=account&embed=1");
+  assert.equal(acctState.drawer, "account");
+  assert.equal(acctState.embed, true);
+  assert.equal(buildUiUrl(acctState), "/?embed=1&drawer=account");
+});
+
+test("AAGUID resolver skips zeroed AAGUID and maps known providers", () => {
+  assert.equal(resolvePasskeyProviderName(ZERO_AAGUID, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"), "macOS Passkey");
+  assert.equal(resolvePasskeyProviderName(ZERO_AAGUID, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)"), "iOS Passkey");
+  assert.equal(resolvePasskeyProviderName(ZERO_AAGUID, "Mozilla/5.0 (Windows NT 10.0)"), "Windows Passkey");
+  assert.equal(resolvePasskeyProviderName("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", ""), "iCloud Keychain");
+  assert.equal(resolvePasskeyProviderName("11111111-2222-3333-4444-555555555555", ""), "Unknown passkey provider");
+});
+
+test("passkey helpers validate usernames, Base64URL IDs, and generate WebAuthn options", async () => {
+  assert.equal(normalizeUsername("  Paul_K "), "paul_k");
+  assert.equal(normalizeUsername("a"), null);
+  assert.equal(normalizeUsername("-bad"), null);
+  assert.equal(normalizeUsername("has space"), null);
+
+  const userId = generateBase64UrlId(24);
+  assert.equal(isValidBase64Url(userId), true);
+  assert.equal(userId.includes("="), false);
+  assert.equal(isValidBase64Url("bad+id="), false);
+
+  const reg = await createRegistrationOptions({
+    rpId: "fabric-ewa.kinlan-test.workers.dev",
+    rpName: "fabric-ewa",
+    userId,
+    userName: "paul",
+    userDisplayName: "Paul Kinlan",
+  });
+  assert.equal(reg.options.rp.id, "fabric-ewa.kinlan-test.workers.dev");
+  assert.equal(reg.options.authenticatorSelection?.residentKey, "required");
+  assert.equal(reg.options.authenticatorSelection?.userVerification, "preferred");
+  assert.equal(reg.options.authenticatorSelection?.authenticatorAttachment, undefined);
+  assert.equal(isValidBase64Url(reg.options.challenge), true);
+
+  const auth = await createAuthenticationOptions({ rpId: "fabric-ewa.kinlan-test.workers.dev" });
+  assert.equal(auth.options.rpId, "fabric-ewa.kinlan-test.workers.dev");
+  assert.deepEqual(auth.options.allowCredentials, []);
+  assert.equal(auth.options.userVerification, "preferred");
+  assert.equal(isValidBase64Url(auth.options.challenge), true);
 });
 
 test("owner session cookie HMAC creation, verification, and formatting", async () => {

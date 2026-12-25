@@ -3,6 +3,15 @@
 // manifest permissions on every message, renders declarative node trees safely
 // with createElement + textContent, and promotes local plugins to Fabric PRs.
 
+import {
+  addPasskeyToAccount,
+  getPasskeyCapabilities,
+  initConditionalLogin,
+  registerAccountWithPasskey,
+  signInWithPasskey,
+  syncAcceptedCredentials,
+  syncUserDetails,
+} from "./passkey-auth.js";
 import { buildUiUrl, parseUiState } from "./ui-state.js";
 
 const initialUi = parseUiState(window.location.search);
@@ -398,6 +407,7 @@ function startPlugin(manifest, source, isUser = false) {
 // Drawers & UI controls
 const customizeDrawer = document.getElementById("customize-drawer");
 const fabricDrawer = document.getElementById("fabric-drawer");
+const accountDrawer = document.getElementById("account-drawer");
 const customizeStatus = document.getElementById("customize-status");
 const editorEl = document.getElementById("custom-plugin-editor");
 
@@ -405,6 +415,7 @@ document.getElementById("open-customize-btn").addEventListener("click", () => {
   customizeDrawer.hidden = !customizeDrawer.hidden;
   if (!customizeDrawer.hidden) {
     fabricDrawer.hidden = true;
+    accountDrawer.hidden = true;
     state.drawer = "customize";
   } else {
     state.drawer = null;
@@ -416,6 +427,7 @@ document.getElementById("open-customize-btn").addEventListener("click", () => {
 
 document.getElementById("open-fabric-btn").addEventListener("click", () => {
   if (fabricDrawer.hidden) {
+    accountDrawer.hidden = true;
     openInspectorFor(state.inspectApp, { tab: state.ftab, file: state.editingPath, pr: state.focusedPr, sync: true });
   } else {
     fabricDrawer.hidden = true;
@@ -423,6 +435,31 @@ document.getElementById("open-fabric-btn").addEventListener("click", () => {
     syncUrl();
   }
   postHeight();
+});
+
+function openAccountDrawer({ sync = true } = {}) {
+  state.drawer = "account";
+  customizeDrawer.hidden = true;
+  fabricDrawer.hidden = true;
+  accountDrawer.hidden = false;
+  if (sync) syncUrl();
+  refreshAccountPanels();
+  postHeight();
+}
+
+document.getElementById("open-account-btn").addEventListener("click", () => {
+  if (accountDrawer.hidden) openAccountDrawer({ sync: true });
+  else {
+    accountDrawer.hidden = true;
+    state.drawer = null;
+    syncUrl();
+    postHeight();
+  }
+});
+
+document.getElementById("open-account-from-prs-btn").addEventListener("click", () => {
+  openAccountDrawer({ sync: true });
+  accountDrawer.scrollIntoView({ behavior: "smooth", block: "start" });
 });
 
 for (const btn of document.querySelectorAll("[data-close]")) {
@@ -439,31 +476,47 @@ document.getElementById("fabric-copy-link-btn").addEventListener("click", (ev) =
   copyCurrentUrl(ev.currentTarget, "Copy link");
 });
 
+const openAccountBtn = document.getElementById("open-account-btn");
 const ownerAuthBadge = document.getElementById("owner-auth-badge");
-const ownerSigninToggleBtn = document.getElementById("owner-signin-toggle-btn");
-const ownerSignoutBtn = document.getElementById("owner-signout-btn");
-const ownerAuthForm = document.getElementById("owner-auth-form");
-const ownerTokenInput = document.getElementById("owner-token-input");
 const ownerAuthStatus = document.getElementById("owner-auth-status");
+const accountSignedOut = document.getElementById("account-signed-out");
+const accountSignedIn = document.getElementById("account-signed-in");
+const ownerClaimNotice = document.getElementById("owner-claim-notice");
+const passkeyCapNotice = document.getElementById("passkey-cap-notice");
+const accountStatus = document.getElementById("account-status");
+const accountUserHeading = document.getElementById("account-user-heading");
+const accountRoleBadge = document.getElementById("account-role-badge");
+const accountProfileUsername = document.getElementById("account-profile-username");
+const accountProfileDisplay = document.getElementById("account-profile-display");
+const ownerUsersCard = document.getElementById("owner-users-card");
+
+function setAccountStatus(text, kind = "") {
+  accountStatus.textContent = text;
+  accountStatus.className = kind ? `status-line ${kind}` : "status-line";
+}
 
 function renderAuthState() {
-  const { configured, authorized, mode } = state.auth;
-  if (authorized) {
-    if (mode === "local") ownerAuthBadge.textContent = "Owner: local dev";
-    else if (mode === "cookie") ownerAuthBadge.textContent = "Owner: signed in";
-    else ownerAuthBadge.textContent = "Owner: authorized";
-    ownerSigninToggleBtn.hidden = true;
-    ownerAuthForm.hidden = true;
-    ownerSignoutBtn.hidden = mode !== "cookie";
-  } else if (configured) {
-    ownerAuthBadge.textContent = "Owner: locked";
-    ownerSigninToggleBtn.hidden = false;
-    ownerSignoutBtn.hidden = true;
+  const { authorized, mode, user, hasOwner } = state.auth;
+  if (user) {
+    openAccountBtn.textContent = `@${user.username}`;
+    ownerAuthBadge.textContent = user.role === "owner" ? `Owner: @${user.username}` : `Member: @${user.username}`;
+    accountSignedOut.hidden = true;
+    accountSignedIn.hidden = false;
+    accountUserHeading.textContent = `${user.displayName} (@${user.username})`;
+    accountRoleBadge.textContent = user.role;
+    accountProfileUsername.value = user.username;
+    accountProfileDisplay.value = user.displayName;
+    ownerUsersCard.hidden = user.role !== "owner";
   } else {
-    ownerAuthBadge.textContent = "Owner: ADMIN_TOKEN unset";
-    ownerSigninToggleBtn.hidden = true;
-    ownerAuthForm.hidden = true;
-    ownerSignoutBtn.hidden = true;
+    openAccountBtn.textContent = "Sign In";
+    accountSignedOut.hidden = false;
+    accountSignedIn.hidden = true;
+    ownerUsersCard.hidden = true;
+    ownerClaimNotice.hidden = Boolean(hasOwner || state.auth.tokenConfigured);
+    if (authorized && mode === "local") ownerAuthBadge.textContent = "Owner: local dev (no passkey yet)";
+    else if (authorized) ownerAuthBadge.textContent = "Owner: authorized";
+    else if (!hasOwner && !state.auth.tokenConfigured) ownerAuthBadge.textContent = "No owner yet — register first passkey";
+    else ownerAuthBadge.textContent = "Sign in with Passkey to merge";
   }
   postHeight();
 }
@@ -475,50 +528,222 @@ async function refreshAuthStatus() {
       state.auth = await res.json();
     }
   } catch {
-    state.auth = { configured: false, authorized: false, mode: "locked", author: "" };
+    state.auth = { configured: false, authorized: false, mode: "locked", author: "", user: null, hasOwner: true };
   }
   renderAuthState();
 }
 
-ownerSigninToggleBtn.addEventListener("click", () => {
-  ownerAuthForm.hidden = !ownerAuthForm.hidden;
-  ownerAuthStatus.textContent = "";
-  if (!ownerAuthForm.hidden) ownerTokenInput.focus();
+function formatDate(ts) {
+  if (!ts) return "Never";
+  return new Date(ts).toLocaleString();
+}
+
+async function loadPasskeysPanel() {
+  const listEl = document.getElementById("passkey-list");
+  clearNode(listEl);
+  if (!state.auth.user) return;
+  const res = await fetch("/_fabric/auth/credentials");
+  if (!res.ok) return;
+  const data = await res.json();
+  const creds = data.credentials || [];
+  await syncAcceptedCredentials(data.rpId, data.userId, creds);
+  if (creds.length === 0) {
+    listEl.appendChild(el("p", { className: "muted-text", textContent: "No passkeys found." }));
+    return;
+  }
+  for (const cred of creds) {
+    const renameBtn = el("button", { type: "button", className: "small-btn", textContent: "Rename" });
+    renameBtn.addEventListener("click", async () => {
+      const nextName = window.prompt("Nickname for this passkey:", cred.name);
+      if (!nextName || !nextName.trim()) return;
+      const rRes = await fetch(`/_fabric/auth/credentials/${encodeURIComponent(cred.id)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nextName.trim() }),
+      });
+      const rData = await rRes.json();
+      if (!rRes.ok) {
+        setAccountStatus(rData.error || "Could not rename passkey.", "err");
+        return;
+      }
+      setAccountStatus("Passkey renamed.", "ok");
+      await loadPasskeysPanel();
+    });
+
+    const delBtn = el("button", { type: "button", className: "small-btn icon-btn danger", textContent: "Delete" });
+    delBtn.addEventListener("click", async () => {
+      if (!window.confirm(`Delete passkey "${cred.name}"?`)) return;
+      const dRes = await fetch(`/_fabric/auth/credentials/${encodeURIComponent(cred.id)}`, { method: "DELETE" });
+      const dData = await dRes.json();
+      if (!dRes.ok) {
+        setAccountStatus(dData.error || "Could not delete passkey.", "err");
+        return;
+      }
+      setAccountStatus("Passkey deleted.", "ok");
+      await loadPasskeysPanel();
+    });
+
+    listEl.appendChild(
+      el("div", { className: "plugin-row" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: cred.name }),
+          el("div", { className: "app-card-links" }, [
+            el("span", { className: "pill", textContent: cred.backedUp ? "Synced" : cred.deviceType }),
+            renameBtn,
+            delBtn,
+          ]),
+        ]),
+        el("p", {
+          className: "muted-text",
+          textContent: `Registered: ${formatDate(cred.registeredAt)} · Last used: ${formatDate(cred.lastUsedAt)}`,
+        }),
+      ]),
+    );
+  }
   postHeight();
+}
+
+async function loadOwnerUsersPanel() {
+  const listEl = document.getElementById("owner-users-list");
+  clearNode(listEl);
+  if (!state.auth.user || state.auth.user.role !== "owner") return;
+  const res = await fetch("/_fabric/auth/users");
+  if (!res.ok) return;
+  const data = await res.json();
+  for (const u of data.users || []) {
+    const nextRole = u.role === "owner" ? "member" : "owner";
+    const toggleBtn = el("button", {
+      type: "button",
+      className: "small-btn",
+      textContent: u.role === "owner" ? "Demote to member" : "Promote to owner",
+    });
+    toggleBtn.addEventListener("click", async () => {
+      const uRes = await fetch(`/_fabric/auth/users/${encodeURIComponent(u.id)}/role`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: nextRole }),
+      });
+      const uData = await uRes.json();
+      if (!uRes.ok) {
+        setAccountStatus(uData.error || "Could not update role.", "err");
+        return;
+      }
+      setAccountStatus(`Updated @${u.username} to ${nextRole}.`, "ok");
+      await refreshAuthStatus();
+      await loadOwnerUsersPanel();
+    });
+    listEl.appendChild(
+      el("div", { className: "plugin-row" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: `${u.displayName} (@${u.username})` }),
+          el("div", { className: "app-card-links" }, [
+            el("span", { className: "pill", textContent: `${u.role} · ${u.passkeyCount} key(s)` }),
+            toggleBtn,
+          ]),
+        ]),
+      ]),
+    );
+  }
+  postHeight();
+}
+
+async function refreshAccountPanels() {
+  const caps = await getPasskeyCapabilities();
+  passkeyCapNotice.hidden = Boolean(caps.supported && caps.platformAuthenticator);
+  if (state.auth.user) {
+    await Promise.all([loadPasskeysPanel(), loadOwnerUsersPanel()]);
+  } else {
+    initConditionalLogin({
+      onSuccess: async (data) => {
+        setAccountStatus(`Signed in as @${data.user.username}.`, "ok");
+        logTrace(`passkey sign-in: @${data.user.username} (${data.user.role})`, "ok");
+        await refreshAuthStatus();
+        await refreshAccountPanels();
+      },
+      onError: (msg) => setAccountStatus(msg, "err"),
+    });
+  }
+}
+
+document.getElementById("passkey-login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  setAccountStatus("Waiting for passkey…");
+  const res = await signInWithPasskey();
+  if (!res.ok) {
+    setAccountStatus(res.error || "Passkey sign-in failed.", res.cancelled ? "" : "err");
+    initConditionalLogin({
+      onSuccess: async (data) => {
+        setAccountStatus(`Signed in as @${data.user.username}.`, "ok");
+        await refreshAuthStatus();
+        await refreshAccountPanels();
+      },
+      onError: (msg) => setAccountStatus(msg, "err"),
+    });
+    return;
+  }
+  setAccountStatus(`Signed in as @${res.user.username} (${res.user.role}).`, "ok");
+  logTrace(`passkey sign-in: @${res.user.username} (${res.user.role})`, "ok");
+  await refreshAuthStatus();
+  await refreshAccountPanels();
 });
 
-ownerAuthForm.addEventListener("submit", async (event) => {
+document.getElementById("passkey-register-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const token = ownerTokenInput.value.trim();
-  if (!token) return;
-  ownerAuthStatus.textContent = "Signing in…";
-  ownerAuthStatus.className = "status-line";
-  const res = await fetch("/_fabric/auth/login", {
-    method: "POST",
+  const username = document.getElementById("passkey-reg-username").value.trim();
+  const displayName = document.getElementById("passkey-reg-display").value.trim();
+  setAccountStatus("Creating passkey account…");
+  const res = await registerAccountWithPasskey({ username, displayName });
+  if (!res.ok) {
+    setAccountStatus(res.error || "Account creation failed.", res.cancelled ? "" : "err");
+    return;
+  }
+  document.getElementById("passkey-register-form").reset();
+  setAccountStatus(`Welcome @${res.user.username}! Role: ${res.user.role}.`, "ok");
+  logTrace(`created passkey account @${res.user.username} (${res.user.role})`, "ok");
+  await refreshAuthStatus();
+  await refreshAccountPanels();
+});
+
+document.getElementById("account-signout-btn").addEventListener("click", async () => {
+  await fetch("/_fabric/auth/logout", { method: "POST" });
+  setAccountStatus("Signed out.");
+  logTrace("signed out");
+  await refreshAuthStatus();
+  await refreshAccountPanels();
+});
+
+document.getElementById("account-profile-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const username = accountProfileUsername.value.trim();
+  const displayName = accountProfileDisplay.value.trim();
+  const res = await fetch("/_fabric/auth/profile", {
+    method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token }),
+    body: JSON.stringify({ username, displayName }),
   });
   const data = await res.json();
   if (!res.ok || !data.ok) {
-    ownerAuthStatus.textContent = data.error || `Sign in failed (${res.status}).`;
-    ownerAuthStatus.className = "status-line err";
+    setAccountStatus(data.error || "Could not update profile.", "err");
     return;
   }
-  ownerTokenInput.value = "";
-  ownerAuthForm.hidden = true;
-  ownerAuthStatus.textContent = "Signed in as owner (HttpOnly cookie active for 24h).";
-  ownerAuthStatus.className = "status-line ok";
-  logTrace("owner session started", "ok");
+  await syncUserDetails(data.rpId, data.userId, data.user.username, data.user.displayName);
+  setAccountStatus("Profile saved.", "ok");
   await refreshAuthStatus();
+  await loadOwnerUsersPanel();
 });
 
-ownerSignoutBtn.addEventListener("click", async () => {
-  await fetch("/_fabric/auth/logout", { method: "POST" });
-  ownerAuthStatus.textContent = "Signed out.";
-  ownerAuthStatus.className = "status-line";
-  logTrace("owner session cleared");
-  await refreshAuthStatus();
+document.getElementById("add-passkey-btn").addEventListener("click", async () => {
+  setAccountStatus("Waiting for new passkey…");
+  const res = await addPasskeyToAccount();
+  if (!res.ok) {
+    setAccountStatus(res.error || "Could not add passkey.", res.cancelled ? "" : "err");
+    return;
+  }
+  setAccountStatus(`Added passkey "${res.credential.name}".`, "ok");
+  await loadPasskeysPanel();
 });
+
+document.getElementById("refresh-users-btn").addEventListener("click", loadOwnerUsersPanel);
 
 function renderCustomizeLists() {
   const linkedEl = document.getElementById("linked-plugins-list");
@@ -892,16 +1117,12 @@ async function loadFabricPrs() {
       const mergeBtn = el("button", { type: "button", textContent: "Owner Merge" });
       mergeBtn.addEventListener("click", async () => {
         if (!state.auth.authorized) {
-          if (state.auth.configured) {
-            ownerAuthForm.hidden = false;
-            ownerAuthStatus.textContent = "Sign in as owner above to merge PRs.";
-            ownerAuthStatus.className = "status-line err";
-            ownerTokenInput.focus();
-          } else {
-            ownerAuthStatus.textContent = "ADMIN_TOKEN is not configured on this Worker yet. Run: npx wrangler secret put ADMIN_TOKEN";
-            ownerAuthStatus.className = "status-line err";
-          }
-          postHeight();
+          ownerAuthStatus.textContent = state.auth.user
+            ? `Signed in as @${state.auth.user.username} (${state.auth.user.role}). Only owners can merge PRs.`
+            : "Sign in with an owner Passkey account to merge PRs.";
+          ownerAuthStatus.className = "status-line err";
+          openAccountDrawer({ sync: true });
+          accountDrawer.scrollIntoView({ behavior: "smooth", block: "start" });
           return;
         }
         const mRes = await fetch(`${base}/pull-requests/${pr.id}/merge`, { method: "POST" });
@@ -929,7 +1150,7 @@ async function loadFabricPrs() {
         el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
         el("div", { className: "app-card-links" }, actionRow),
       ]),
-      el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}` }),
+      el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}${pr.author ? ` · by ${pr.author}` : " · anonymous"}` }),
       pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,
       trialBox,
     ]);
@@ -1009,9 +1230,13 @@ function applyUiStateFromUrl() {
   if (ui.drawer === "customize") {
     state.drawer = "customize";
     fabricDrawer.hidden = true;
+    accountDrawer.hidden = true;
     customizeDrawer.hidden = false;
     renderCustomizeLists();
+  } else if (ui.drawer === "account") {
+    openAccountDrawer({ sync: false });
   } else if (ui.drawer === "fabric") {
+    accountDrawer.hidden = true;
     openInspectorFor(ui.inspectApp, {
       tab: ui.tab,
       file: ui.file,
@@ -1022,6 +1247,7 @@ function applyUiStateFromUrl() {
     state.drawer = null;
     customizeDrawer.hidden = true;
     fabricDrawer.hidden = true;
+    accountDrawer.hidden = true;
   }
   postHeight();
 }
