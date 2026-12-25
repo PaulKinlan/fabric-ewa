@@ -42,6 +42,7 @@ self.addEventListener("message", (event) => {
   if (event.data?.t === "sw:screen" && typeof event.data.url === "string" && event.ports[0]) {
     const url = new URL(event.data.url, location.href);
     const port = event.ports[0];
+    if (isFabricBypass(url.pathname)) return port.postMessage(false);
     // An address another route answers (a space's /s/…, a made app's /apps/…, a person's /user/…) is never the root app's screen.
     const reserved = routes.some((route) => route.prefix && url.pathname.startsWith(route.prefix));
     const found = url.origin === location.origin && !reserved ? appAt(new Request(url), url, { fetch: (request) => cached(request, event) }) : Promise.resolve(undefined);
@@ -50,7 +51,11 @@ self.addEventListener("message", (event) => {
   if (event.data?.t !== "sw:warm" || !Array.isArray(event.data.urls)) return;
   // And the site's front page, which answering an app's folder reads to tell the app's page from a server's
   // fallback page (sw/routes/apps.js): not kept, the first visit back to an app waited on the network for it.
-  const asked = event.data.urls.filter((u) => typeof u === "string" && new URL(u, location.href).origin === location.origin).slice(0, 200);
+  const asked = event.data.urls.filter((u) => {
+    if (typeof u !== "string") return false;
+    const target = new URL(u, location.href);
+    return target.origin === location.origin && !isFabricBypass(target.pathname);
+  }).slice(0, 200);
   // And the app.html of each folder the page was opened at. A first visit to an app's folder is answered with the
   // folder's own page (the build writes the app's page there, scripts/folder-pages.mjs); from now on this worker
   // answers the folder with its app.html, which that visit never asked for, and the first visit back waited on the
@@ -63,9 +68,24 @@ self.addEventListener("message", (event) => {
   if (!LOCAL) event.waitUntil(keepParts(CACHE));
 });
 
+/** Fabric protocol, PR previews, API, and server-plugin endpoints must always bypass the Service Worker. */
+function isFabricBypass(pathname) {
+  return (
+    pathname === "/_fabric" ||
+    pathname.startsWith("/_fabric/") ||
+    /\/_fabric(\/|$)/.test(pathname) ||
+    /\/_preview(\/|$)/.test(pathname) ||
+    pathname === "/api" ||
+    pathname.startsWith("/api/") ||
+    pathname === "/demos/survey/answer" ||
+    pathname.startsWith("/demos/survey/answer/")
+  );
+}
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== location.origin) return;
+  if (isFabricBypass(url.pathname)) return;
   // A visit begins: once the page has had time to draw, the parts a newer deploy brought are kept too (sw/parts.js).
   if (event.request.mode === "navigate" && cacheFirst(event.request)) event.waitUntil(keepParts(CACHE));
   // A page it serves waits for the host before its first paint (sw/render-blocking.js).
@@ -245,7 +265,7 @@ function cacheFirst(request) {
   // server can't be reached the kept copy still answers.
   if (request.cache === "reload") return false;
   const path = new URL(request.url).pathname;
-  return !path.startsWith("/s/") && !path.startsWith("/auth/");
+  return !path.startsWith("/s/") && !path.startsWith("/auth/") && !path.startsWith("/demos/") && !path.startsWith("/app/") && path !== "/" && path !== "/index.html";
 }
 
 /**

@@ -86,3 +86,38 @@ test("all 13 synced EWA demos exist with app.html and survey server plugin wraps
   assert.ok(wrapped.modules["harness.js"].includes("export class ServerPluginFacet extends DurableObject"));
   assert.ok(wrapped.modules["plugin.js"].includes('runs: "server"'));
 });
+
+test("public/sw.js bypasses Fabric, preview, API, and server-plugin routes and makes /demos/ network-first", () => {
+  const swSrc = fs.readFileSync(path.join(root, "public/sw.js"), "utf8");
+  assert.ok(swSrc.includes("function isFabricBypass(pathname)"), "Expected isFabricBypass helper");
+  assert.ok(swSrc.includes("if (isFabricBypass(url.pathname)) return;"), "Expected fetch handler bypass");
+  assert.ok(swSrc.includes("if (isFabricBypass(url.pathname)) return port.postMessage(false);"), "Expected sw:screen bypass");
+  assert.ok(swSrc.includes('!path.startsWith("/demos/")'), "Expected /demos/ to be network-first");
+
+  const match = swSrc.match(/function isFabricBypass\(pathname\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(match, "Could not extract isFabricBypass body");
+  const isFabricBypass = new Function(`${match[0]}; return isFabricBypass;`)();
+
+  for (const bypassPath of [
+    "/_fabric",
+    "/_fabric/fork",
+    "/demos/beats/_fabric",
+    "/demos/beats/_fabric/source/live",
+    "/demos/beats/_preview/pr/2/",
+    "/demos/survey/answer",
+    "/api/apps",
+  ]) {
+    assert.equal(isFabricBypass(bypassPath), true, `Expected bypass for ${bypassPath}`);
+  }
+
+  for (const appPath of [
+    "/demos/beats/",
+    "/demos/reading-list/book/42",
+    "/platform/host.js",
+  ]) {
+    assert.equal(isFabricBypass(appPath), false, `Expected SW handling for ${appPath}`);
+  }
+
+  const headers = fs.readFileSync(path.join(root, "public/_headers"), "utf8");
+  assert.match(headers, /^\/sw\.js\s*\n\s*Cache-Control:\s*no-cache/m);
+});

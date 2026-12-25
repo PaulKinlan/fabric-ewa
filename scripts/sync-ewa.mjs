@@ -52,6 +52,61 @@ for (const entry of PLATFORM_ENTRIES) {
   fs.cpSync(src, dst, { recursive: true });
 }
 
+function patchServiceWorker(swPath) {
+  let src = fs.readFileSync(swPath, "utf8");
+  const replaceExact = (label, target, replacement) => {
+    if (!src.includes(target)) {
+      fail(`patchServiceWorker: missing anchor for ${label} in ${swPath}`);
+    }
+    src = src.replace(target, replacement);
+  };
+
+  replaceExact(
+    "fetch listener",
+    `self.addEventListener("fetch", (event) => {\n  const url = new URL(event.request.url);\n  if (url.origin !== location.origin) return;`,
+    `/** Fabric protocol, PR previews, API, and server-plugin endpoints must always bypass the Service Worker. */
+function isFabricBypass(pathname) {
+  return (
+    pathname === "/_fabric" ||
+    pathname.startsWith("/_fabric/") ||
+    /\\/_fabric(\\/|$)/.test(pathname) ||
+    /\\/_preview(\\/|$)/.test(pathname) ||
+    pathname === "/api" ||
+    pathname.startsWith("/api/") ||
+    pathname === "/demos/survey/answer" ||
+    pathname.startsWith("/demos/survey/answer/")
+  );
+}
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin !== location.origin) return;
+  if (isFabricBypass(url.pathname)) return;`,
+  );
+
+  replaceExact(
+    "sw:screen bypass",
+    `    const port = event.ports[0];`,
+    `    const port = event.ports[0];\n    if (isFabricBypass(url.pathname)) return port.postMessage(false);`,
+  );
+
+  replaceExact(
+    "sw:warm filter",
+    `  const asked = event.data.urls.filter((u) => typeof u === "string" && new URL(u, location.href).origin === location.origin).slice(0, 200);`,
+    `  const asked = event.data.urls.filter((u) => {\n    if (typeof u !== "string") return false;\n    const target = new URL(u, location.href);\n    return target.origin === location.origin && !isFabricBypass(target.pathname);\n  }).slice(0, 200);`,
+  );
+
+  replaceExact(
+    "cacheFirst policy",
+    `  return !path.startsWith("/s/") && !path.startsWith("/auth/");`,
+    `  return !path.startsWith("/s/") && !path.startsWith("/auth/") && !path.startsWith("/demos/") && !path.startsWith("/app/") && path !== "/" && path !== "/index.html";`,
+  );
+
+  fs.writeFileSync(swPath, src, "utf8");
+}
+
+patchServiceWorker(path.join(publicDir, "sw.js"));
+
 // 2. Write public/_headers preserving EWA's plugin Worker CSP and Trusted Types
 const headersContent = `# Plugin workers: no network unless the plugin has the \`network\` permission.
 /assets/runtime-*
@@ -62,6 +117,12 @@ const headersContent = `# Plugin workers: no network unless the plugin has the \
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+
+/sw.js
+  Cache-Control: no-cache
+
+/sw/*
+  Cache-Control: no-cache
 
 /*
   X-Content-Type-Options: nosniff
