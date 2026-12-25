@@ -87,6 +87,7 @@
             <span class="muted-text">App:</span>
             <select id="fabric-app-select" aria-label="Select Fabric app to inspect"></select>
           </label>
+          <button type="button" id="fabric-copy-link-btn" class="small-btn">Copy link</button>
           <button type="button" data-close="fabric-drawer">Close</button>
         </div>
       </div>
@@ -123,8 +124,18 @@
       </div>
 
       <div data-fpanel="prs" hidden>
-        <div class="row-actions">
-          <button type="button" id="refresh-prs-btn">Refresh PRs</button>
+        <div class="owner-auth-bar">
+          <div class="row-actions">
+            <span id="owner-auth-badge" class="pill">Owner: checking…</span>
+            <button type="button" id="owner-signin-toggle-btn" class="small-btn" hidden>Owner Sign In</button>
+            <button type="button" id="owner-signout-btn" class="small-btn" hidden>Sign Out</button>
+            <button type="button" id="refresh-prs-btn" class="small-btn">Refresh PRs</button>
+          </div>
+          <form id="owner-auth-form" class="row-form" hidden>
+            <input id="owner-token-input" type="password" autocomplete="current-password" placeholder="Enter ADMIN_TOKEN (stored as HttpOnly cookie)">
+            <button type="submit" class="primary">Sign In</button>
+          </form>
+          <div id="owner-auth-status" class="status-line" aria-live="polite"></div>
         </div>
         <div id="fabric-pr-list" class="queue-list"></div>
       </div>

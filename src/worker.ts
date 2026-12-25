@@ -1,3 +1,11 @@
+import {
+  createOwnerSessionCookieValue,
+  formatOwnerClearCookie,
+  formatOwnerSetCookie,
+  OWNER_COOKIE_NAME,
+  parseCookie,
+  verifyOwnerSessionCookieValue,
+} from "./auth.ts";
 import { Boot, type BootEnv, isValidAppId } from "./boot.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
 
@@ -90,21 +98,44 @@ async function readTextCapped(body: ReadableStream<Uint8Array> | null, maxBytes:
   return new TextDecoder("utf-8", { fatal: false }).decode(buf);
 }
 
-function isOwnerAuthorized(request: Request, env: Env): { ok: boolean; author: string } {
+interface OwnerAuthResult {
+  ok: boolean;
+  author: string;
+  mode: "token" | "cookie" | "local" | "locked" | "unconfigured";
+  configured: boolean;
+}
+
+async function isOwnerAuthorized(request: Request, env: Env): Promise<OwnerAuthResult> {
   const token = env.ADMIN_TOKEN;
   if (token && token.length > 0) {
     const auth = request.headers.get("authorization") ?? "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
     if (bearer && constantTimeEqual(bearer, token)) {
-      return { ok: true, author: "owner-token" };
+      return { ok: true, author: "owner-token", mode: "token", configured: true };
     }
-    return { ok: false, author: "" };
+    const cookieVal = parseCookie(request.headers.get("cookie"), OWNER_COOKIE_NAME);
+    if (cookieVal && (await verifyOwnerSessionCookieValue(cookieVal, token))) {
+      const method = request.method.toUpperCase();
+      const needsCsrfCheck = method !== "GET" && method !== "HEAD";
+      if (needsCsrfCheck) {
+        const originHeader = request.headers.get("origin");
+        const fetchSite = request.headers.get("sec-fetch-site");
+        const expectedOrigin = new URL(request.url).origin;
+        const originOk = !originHeader || originHeader === expectedOrigin;
+        const siteOk = !fetchSite || fetchSite === "same-origin" || fetchSite === "none";
+        if (!originOk || !siteOk) {
+          return { ok: false, author: "", mode: "locked", configured: true };
+        }
+      }
+      return { ok: true, author: "owner-session", mode: "cookie", configured: true };
+    }
+    return { ok: false, author: "", mode: "locked", configured: true };
   }
   const host = new URL(request.url).hostname.toLowerCase();
   if (host === "localhost" || host === "127.0.0.1") {
-    return { ok: true, author: "local-dev" };
+    return { ok: true, author: "local-dev", mode: "local", configured: false };
   }
-  return { ok: false, author: "" };
+  return { ok: false, author: "", mode: "unconfigured", configured: false };
 }
 
 function fabricPrefix(appId: string): string {
@@ -242,8 +273,60 @@ async function handleFabricRoute(
     return textRes(help, 200, { Vary: "Accept" });
   }
 
+  // Owner session auth endpoints (workbench root only)
+  if (appId === "workbench" && subPath === "/auth/status" && method === "GET") {
+    const auth = await isOwnerAuthorized(request, env);
+    return jsonRes({
+      configured: auth.configured,
+      authorized: auth.ok,
+      mode: auth.mode,
+      author: auth.author,
+    });
+  }
+
+  if (appId === "workbench" && subPath === "/auth/login" && method === "POST") {
+    if (!env.ADMIN_TOKEN) {
+      return jsonRes(
+        {
+          ok: false,
+          error: "ADMIN_TOKEN secret is not configured on this Worker. Run: npx wrangler secret put ADMIN_TOKEN",
+        },
+        503,
+      );
+    }
+    const raw = await readTextCapped(request.body, 4096);
+    if (raw === null) return jsonRes({ ok: false, error: "Payload too large." }, 413);
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const maybe = JSON.parse(raw);
+      if (maybe && typeof maybe === "object" && !Array.isArray(maybe)) parsed = maybe as Record<string, unknown>;
+    } catch {
+      return jsonRes({ ok: false, error: "Expected JSON body { token }." }, 400);
+    }
+    const supplied = parsed && typeof parsed.token === "string" ? parsed.token : "";
+    if (!supplied || !constantTimeEqual(supplied, env.ADMIN_TOKEN)) {
+      return jsonRes({ ok: false, error: "Invalid ADMIN_TOKEN." }, 403);
+    }
+    const cookieVal = await createOwnerSessionCookieValue(env.ADMIN_TOKEN);
+    const isHttps = url.protocol === "https:";
+    return jsonRes(
+      { ok: true, authorized: true, mode: "cookie", author: "owner-session" },
+      200,
+      { "Set-Cookie": formatOwnerSetCookie(cookieVal, isHttps) },
+    );
+  }
+
+  if (appId === "workbench" && subPath === "/auth/logout" && method === "POST") {
+    const isHttps = url.protocol === "https:";
+    return jsonRes(
+      { ok: true, authorized: false },
+      200,
+      { "Set-Cookie": formatOwnerClearCookie(isHttps) },
+    );
+  }
+
   if (subPath === "/versions" && method === "GET") {
-    const owner = isOwnerAuthorized(request, env);
+    const owner = await isOwnerAuthorized(request, env);
     return jsonRes(await boot.listVersions(appId, owner.ok));
   }
 
@@ -348,8 +431,8 @@ async function handleFabricRoute(
 
   const mergeMatch = subPath.match(/^\/pull-requests\/(\d+)\/merge$/);
   if (mergeMatch && method === "POST") {
-    const owner = isOwnerAuthorized(request, env);
-    if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Set ADMIN_TOKEN or run locally via wrangler dev." }, 403);
+    const owner = await isOwnerAuthorized(request, env);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Sign in via Owner Sign In, send Bearer ADMIN_TOKEN, or run locally via wrangler dev." }, 403);
     const res = await boot.mergePullRequest(appId, Number(mergeMatch[1]), owner.author);
     return jsonRes(res, res.status);
   }
@@ -383,7 +466,7 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/source" && method === "POST") {
-    const owner = isOwnerAuthorized(request, env);
+    const owner = await isOwnerAuthorized(request, env);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required. Set ADMIN_TOKEN secret or run locally via wrangler dev." }, 403);
     const payload = (await request.json()) as { base?: number; note?: string; files?: Record<string, string>; changes?: unknown[] };
     const live = await boot.getLiveVersion(appId);
@@ -398,7 +481,7 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/undo" && method === "POST") {
-    const owner = isOwnerAuthorized(request, env);
+    const owner = await isOwnerAuthorized(request, env);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required." }, 403);
     const payload = (await request.json()) as { version?: number };
     const res = await boot.undoVersion(appId, Number(payload.version), owner.author);
@@ -406,7 +489,7 @@ async function handleFabricRoute(
   }
 
   if (subPath === "/mcp" && method === "POST") {
-    const owner = isOwnerAuthorized(request, env);
+    const owner = await isOwnerAuthorized(request, env);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required for MCP." }, 403);
     const payload = (await request.json()) as { id?: unknown; method?: string; params?: Record<string, unknown> };
     return jsonRes(await boot.handleMcp(appId, payload, owner.author));

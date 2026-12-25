@@ -3,6 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createOwnerSessionCookieValue,
+  formatOwnerClearCookie,
+  formatOwnerSetCookie,
+  OWNER_COOKIE_NAME,
+  parseCookie,
+  verifyOwnerSessionCookieValue,
+} from "../src/auth.ts";
+import { buildUiUrl, parseUiState } from "../public/ui-state.js";
 import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
 import { wrapEwaServerPlugin } from "../src/ewa-server-plugin.ts";
@@ -61,8 +70,8 @@ test("sha256Hex returns standard digest", async () => {
   assert.equal(await sha256Hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
 });
 
-test("public/ewa-host.js and public/fabric-embed.js contain zero unsafe HTML injection sinks", () => {
-  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js"]) {
+test("public/ewa-host.js, public/fabric-embed.js, and public/ui-state.js contain zero unsafe HTML injection sinks", () => {
+  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js", "public/ui-state.js"]) {
     const src = fs.readFileSync(path.join(root, rel), "utf8");
     assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `Unsafe sink in ${rel}`);
   }
@@ -120,4 +129,73 @@ test("public/sw.js bypasses Fabric, preview, API, and server-plugin routes and m
 
   const headers = fs.readFileSync(path.join(root, "public/_headers"), "utf8");
   assert.match(headers, /^\/sw\.js\s*\n\s*Cache-Control:\s*no-cache/m);
+});
+
+test("ui-state parses and serializes deep links cleanly", () => {
+  assert.deepEqual(parseUiState(""), {
+    embed: false,
+    drawer: null,
+    inspectApp: "workbench",
+    tab: "source",
+    file: null,
+    pr: null,
+  });
+  assert.equal(buildUiUrl({ drawer: null }), "/");
+
+  const srcState = parseUiState("?inspect=beats&tab=source&file=beat-pad.js");
+  assert.deepEqual(srcState, {
+    embed: false,
+    drawer: "fabric",
+    inspectApp: "beats",
+    tab: "source",
+    file: "beat-pad.js",
+    pr: null,
+  });
+  assert.equal(buildUiUrl(srcState), "/?inspect=beats&tab=source&file=beat-pad.js");
+
+  const prState = parseUiState("?inspect=beats&tab=prs&pr=2&embed=1");
+  assert.deepEqual(prState, {
+    embed: true,
+    drawer: "fabric",
+    inspectApp: "beats",
+    tab: "prs",
+    file: null,
+    pr: 2,
+  });
+  assert.equal(buildUiUrl(prState), "/?embed=1&inspect=beats&tab=prs&pr=2");
+
+  const custState = parseUiState("?drawer=customize&embed=1");
+  assert.deepEqual(custState, {
+    embed: true,
+    drawer: "customize",
+    inspectApp: "workbench",
+    tab: "source",
+    file: null,
+    pr: null,
+  });
+  assert.equal(buildUiUrl(custState), "/?embed=1&drawer=customize");
+
+  const badState = parseUiState("?inspect=survey&tab=bogus&pr=abc");
+  assert.equal(badState.tab, "source");
+  assert.equal(badState.pr, null);
+});
+
+test("owner session cookie HMAC creation, verification, and formatting", async () => {
+  const secret = "test-owner-secret-123";
+  const now = 1_700_000_000_000;
+  const cookieVal = await createOwnerSessionCookieValue(secret, now, 60_000);
+  assert.equal(await verifyOwnerSessionCookieValue(cookieVal, secret, now + 1000), true);
+  assert.equal(await verifyOwnerSessionCookieValue(cookieVal, secret, now + 61_000), false);
+  assert.equal(await verifyOwnerSessionCookieValue(cookieVal, "wrong-secret", now + 1000), false);
+  assert.equal(await verifyOwnerSessionCookieValue(`${cookieVal.slice(0, -1)}0`, secret, now + 1000), false);
+  assert.equal(await verifyOwnerSessionCookieValue("not-a-cookie", secret, now), false);
+
+  const header = `other=1; ${OWNER_COOKIE_NAME}=${cookieVal}; theme=dark`;
+  assert.equal(parseCookie(header, OWNER_COOKIE_NAME), cookieVal);
+  assert.equal(parseCookie(header, "missing"), null);
+
+  const setHttps = formatOwnerSetCookie(cookieVal, true, 3600);
+  assert.match(setHttps, /^fabric_owner=.*; Path=\/; HttpOnly; SameSite=Strict; Max-Age=3600; Secure$/);
+  const clearHttp = formatOwnerClearCookie(false);
+  assert.equal(clearHttp, "fabric_owner=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
 });

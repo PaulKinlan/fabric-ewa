@@ -3,8 +3,10 @@
 // manifest permissions on every message, renders declarative node trees safely
 // with createElement + textContent, and promotes local plugins to Fabric PRs.
 
-const params = new URLSearchParams(window.location.search);
-if (params.get("embed") === "1") {
+import { buildUiUrl, parseUiState } from "./ui-state.js";
+
+const initialUi = parseUiState(window.location.search);
+if (initialUi.embed) {
   document.body.classList.add("is-embed");
 }
 
@@ -152,7 +154,15 @@ function renderSafeTree(spec, pluginId, worker) {
 
 const state = {
   version: 1,
-  inspectApp: "workbench",
+  embed: initialUi.embed,
+  drawer: initialUi.drawer,
+  inspectApp: initialUi.inspectApp,
+  ftab: initialUi.tab,
+  editingPath: null,
+  editingOriginal: "",
+  focusedPr: initialUi.pr,
+  fabricFiles: {},
+  auth: { configured: false, authorized: false, mode: "checking", author: "" },
   apps: [],
   linkedPlugins: [],
   samples: [],
@@ -162,6 +172,37 @@ const state = {
   placedNodes: new Map(), // pluginId -> Map<slotName, element>
   bus: new Map(),
 };
+
+function syncUrl({ replace = false } = {}) {
+  const next = buildUiUrl(
+    {
+      embed: state.embed,
+      drawer: state.drawer,
+      inspectApp: state.inspectApp,
+      tab: state.ftab,
+      file: state.ftab === "source" ? state.editingPath : null,
+      pr: state.ftab === "prs" ? state.focusedPr : null,
+    },
+    window.location.pathname,
+  );
+  const current = `${window.location.pathname}${window.location.search}`;
+  if (next === current) return;
+  if (replace) history.replaceState(null, "", next);
+  else history.pushState(null, "", next);
+}
+
+async function copyCurrentUrl(buttonEl, label = "Copy link") {
+  const url = window.location.href;
+  try {
+    await navigator.clipboard.writeText(url);
+    buttonEl.textContent = "Copied!";
+  } catch {
+    buttonEl.textContent = "Copy URL bar";
+  }
+  setTimeout(() => {
+    buttonEl.textContent = label;
+  }, 1500);
+}
 
 function broadcastEvent(event, payload) {
   for (const [id, entry] of state.workers.entries()) {
@@ -362,18 +403,24 @@ const editorEl = document.getElementById("custom-plugin-editor");
 
 document.getElementById("open-customize-btn").addEventListener("click", () => {
   customizeDrawer.hidden = !customizeDrawer.hidden;
-  if (!customizeDrawer.hidden) fabricDrawer.hidden = true;
+  if (!customizeDrawer.hidden) {
+    fabricDrawer.hidden = true;
+    state.drawer = "customize";
+  } else {
+    state.drawer = null;
+  }
+  syncUrl();
   renderCustomizeLists();
   postHeight();
 });
 
 document.getElementById("open-fabric-btn").addEventListener("click", () => {
-  fabricDrawer.hidden = !fabricDrawer.hidden;
-  if (!fabricDrawer.hidden) {
-    customizeDrawer.hidden = true;
-    loadFabricSource();
-    loadFabricPrs();
-    loadFabricData();
+  if (fabricDrawer.hidden) {
+    openInspectorFor(state.inspectApp, { tab: state.ftab, file: state.editingPath, pr: state.focusedPr, sync: true });
+  } else {
+    fabricDrawer.hidden = true;
+    state.drawer = null;
+    syncUrl();
   }
   postHeight();
 });
@@ -381,9 +428,97 @@ document.getElementById("open-fabric-btn").addEventListener("click", () => {
 for (const btn of document.querySelectorAll("[data-close]")) {
   btn.addEventListener("click", () => {
     document.getElementById(btn.dataset.close).hidden = true;
+    state.drawer = null;
+    syncUrl();
     postHeight();
   });
 }
+
+document.getElementById("fabric-copy-link-btn").addEventListener("click", (ev) => {
+  syncUrl({ replace: true });
+  copyCurrentUrl(ev.currentTarget, "Copy link");
+});
+
+const ownerAuthBadge = document.getElementById("owner-auth-badge");
+const ownerSigninToggleBtn = document.getElementById("owner-signin-toggle-btn");
+const ownerSignoutBtn = document.getElementById("owner-signout-btn");
+const ownerAuthForm = document.getElementById("owner-auth-form");
+const ownerTokenInput = document.getElementById("owner-token-input");
+const ownerAuthStatus = document.getElementById("owner-auth-status");
+
+function renderAuthState() {
+  const { configured, authorized, mode } = state.auth;
+  if (authorized) {
+    if (mode === "local") ownerAuthBadge.textContent = "Owner: local dev";
+    else if (mode === "cookie") ownerAuthBadge.textContent = "Owner: signed in";
+    else ownerAuthBadge.textContent = "Owner: authorized";
+    ownerSigninToggleBtn.hidden = true;
+    ownerAuthForm.hidden = true;
+    ownerSignoutBtn.hidden = mode !== "cookie";
+  } else if (configured) {
+    ownerAuthBadge.textContent = "Owner: locked";
+    ownerSigninToggleBtn.hidden = false;
+    ownerSignoutBtn.hidden = true;
+  } else {
+    ownerAuthBadge.textContent = "Owner: ADMIN_TOKEN unset";
+    ownerSigninToggleBtn.hidden = true;
+    ownerAuthForm.hidden = true;
+    ownerSignoutBtn.hidden = true;
+  }
+  postHeight();
+}
+
+async function refreshAuthStatus() {
+  try {
+    const res = await fetch("/_fabric/auth/status");
+    if (res.ok) {
+      state.auth = await res.json();
+    }
+  } catch {
+    state.auth = { configured: false, authorized: false, mode: "locked", author: "" };
+  }
+  renderAuthState();
+}
+
+ownerSigninToggleBtn.addEventListener("click", () => {
+  ownerAuthForm.hidden = !ownerAuthForm.hidden;
+  ownerAuthStatus.textContent = "";
+  if (!ownerAuthForm.hidden) ownerTokenInput.focus();
+  postHeight();
+});
+
+ownerAuthForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = ownerTokenInput.value.trim();
+  if (!token) return;
+  ownerAuthStatus.textContent = "Signing in…";
+  ownerAuthStatus.className = "status-line";
+  const res = await fetch("/_fabric/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    ownerAuthStatus.textContent = data.error || `Sign in failed (${res.status}).`;
+    ownerAuthStatus.className = "status-line err";
+    return;
+  }
+  ownerTokenInput.value = "";
+  ownerAuthForm.hidden = true;
+  ownerAuthStatus.textContent = "Signed in as owner (HttpOnly cookie active for 24h).";
+  ownerAuthStatus.className = "status-line ok";
+  logTrace("owner session started", "ok");
+  await refreshAuthStatus();
+});
+
+ownerSignoutBtn.addEventListener("click", async () => {
+  await fetch("/_fabric/auth/logout", { method: "POST" });
+  ownerAuthStatus.textContent = "Signed out.";
+  ownerAuthStatus.className = "status-line";
+  logTrace("owner session cleared");
+  await refreshAuthStatus();
+});
 
 function renderCustomizeLists() {
   const linkedEl = document.getElementById("linked-plugins-list");
@@ -504,13 +639,23 @@ document.getElementById("promote-custom-btn").addEventListener("click", async ()
   logTrace(`promoted ${path} -> Fabric PR #${data.id}`, "ok");
 });
 
-// Fabric Inspector tabs
+// Fabric Inspector tabs & URL-synced state
+function setFabricTab(tab, { sync = true } = {}) {
+  const nextTab = ["source", "prs", "data", "inbox"].includes(tab) ? tab : "source";
+  state.ftab = nextTab;
+  for (const b of document.querySelectorAll("[data-ftab]")) {
+    b.setAttribute("aria-selected", b.dataset.ftab === nextTab ? "true" : "false");
+  }
+  for (const p of document.querySelectorAll("[data-fpanel]")) {
+    p.hidden = p.dataset.fpanel !== nextTab;
+  }
+  if (sync) syncUrl();
+  postHeight();
+}
+
 for (const btn of document.querySelectorAll("[data-ftab]")) {
   btn.addEventListener("click", () => {
-    const target = btn.dataset.ftab;
-    for (const b of document.querySelectorAll("[data-ftab]")) b.setAttribute("aria-selected", b === btn ? "true" : "false");
-    for (const p of document.querySelectorAll("[data-fpanel]")) p.hidden = p.dataset.fpanel !== target;
-    postHeight();
+    setFabricTab(btn.dataset.ftab, { sync: true });
   });
 }
 
@@ -518,15 +663,49 @@ function fabricBaseFor(appId) {
   return appId === "workbench" ? "/_fabric" : `/demos/${appId}/_fabric`;
 }
 
-function openInspectorFor(appId) {
-  state.inspectApp = appId;
-  state.editingPath = null;
-  state.editingOriginal = "";
+function highlightActiveFileButton() {
+  for (const b of document.querySelectorAll("#fabric-file-list .file-btn")) {
+    b.classList.toggle("active", b.dataset.filePath === state.editingPath);
+  }
+}
+
+async function selectFabricFile(filePath, { sync = true } = {}) {
+  const base = fabricBaseFor(state.inspectApp);
+  const hash = state.fabricFiles[filePath];
+  if (hash === undefined) return false;
+  state.editingPath = filePath;
+  highlightActiveFileButton();
+  document.getElementById("fabric-file-path").textContent = filePath;
+  document.getElementById("fabric-file-hash").textContent = `sha256: ${hash}`;
+  const fRes = await fetch(`${base}/source/live/${filePath.split("/").map(encodeURIComponent).join("/")}`);
+  if (!fRes.ok) return false;
+  const body = await fRes.text();
+  state.editingOriginal = body;
+  document.getElementById("fabric-file-editor").value = body;
+  document.getElementById("fabric-editor-status").textContent = "";
+  clearNode(document.getElementById("fabric-editor-links"));
+  if (sync) syncUrl();
+  postHeight();
+  return true;
+}
+
+function openInspectorFor(appId, { tab = "source", file = null, pr = null, sync = true, replace = false } = {}) {
+  const validApp = state.apps.some((a) => a.id === appId) ? appId : "workbench";
+  const changedApp = state.inspectApp !== validApp;
+  state.drawer = "fabric";
+  state.inspectApp = validApp;
+  state.focusedPr = pr;
+  if (changedApp || !file) {
+    state.editingPath = file;
+    state.editingOriginal = "";
+  }
   const sel = document.getElementById("fabric-app-select");
-  if (sel) sel.value = appId;
-  inboxConv = null;
-  clearNode(document.getElementById("fabric-inbox-log"));
-  document.getElementById("fabric-file-path").textContent = "Select a file";
+  if (sel) sel.value = validApp;
+  if (changedApp) {
+    inboxConv = null;
+    clearNode(document.getElementById("fabric-inbox-log"));
+  }
+  document.getElementById("fabric-file-path").textContent = file || "Select a file";
   document.getElementById("fabric-file-hash").textContent = "";
   document.getElementById("fabric-file-editor").value = "";
   document.getElementById("fabric-pr-note").value = "";
@@ -534,39 +713,38 @@ function openInspectorFor(appId) {
   clearNode(document.getElementById("fabric-editor-links"));
   fabricDrawer.hidden = false;
   customizeDrawer.hidden = true;
-  loadFabricSource();
+  setFabricTab(tab, { sync: false });
+  if (sync) syncUrl({ replace });
+  loadFabricSource(file);
   loadFabricPrs();
   loadFabricData();
   postHeight();
 }
 
 document.getElementById("fabric-app-select").addEventListener("change", (ev) => {
-  openInspectorFor(ev.target.value);
+  openInspectorFor(ev.target.value, { tab: state.ftab, file: null, pr: null, sync: true });
 });
 
-async function loadFabricSource() {
+async function loadFabricSource(preferredFile = null) {
   const listEl = document.getElementById("fabric-file-list");
   clearNode(listEl);
   const base = fabricBaseFor(state.inspectApp);
   const res = await fetch(`${base}/source/live`);
   const files = await res.json();
+  state.fabricFiles = files;
   const paths = Object.keys(files);
   for (const path of paths) {
-    const hash = files[path];
-    const btn = el("button", { type: "button", className: "file-btn", textContent: path });
-    btn.addEventListener("click", async () => {
-      state.editingPath = path;
-      document.getElementById("fabric-file-path").textContent = path;
-      document.getElementById("fabric-file-hash").textContent = `sha256: ${hash}`;
-      const fRes = await fetch(`${base}/source/live/${path.split("/").map(encodeURIComponent).join("/")}`);
-      const body = await fRes.text();
-      state.editingOriginal = body;
-      document.getElementById("fabric-file-editor").value = body;
-      document.getElementById("fabric-editor-status").textContent = "";
-      clearNode(document.getElementById("fabric-editor-links"));
-      postHeight();
+    const btn = el("button", { type: "button", className: "file-btn", "data-file-path": path, textContent: path });
+    btn.addEventListener("click", () => {
+      selectFabricFile(path, { sync: true });
     });
     listEl.appendChild(btn);
+  }
+  const target = preferredFile && Object.hasOwn(files, preferredFile) ? preferredFile : state.editingPath && Object.hasOwn(files, state.editingPath) ? state.editingPath : null;
+  if (target) {
+    await selectFabricFile(target, { sync: false });
+  } else {
+    highlightActiveFileButton();
   }
 }
 
@@ -698,18 +876,43 @@ async function loadFabricPrs() {
       }
     }
     if (pr.changes) actionRow.push(trialBtn);
+    const prLinkBtn = el("button", { type: "button", className: "small-btn", textContent: "Copy link" });
+    prLinkBtn.addEventListener("click", () => {
+      state.focusedPr = pr.id;
+      setFabricTab("prs", { sync: false });
+      syncUrl();
+      for (const elCard of document.querySelectorAll("#fabric-pr-list .queue-item")) {
+        elCard.classList.toggle("is-focused", elCard.dataset.prId === String(pr.id));
+      }
+      copyCurrentUrl(prLinkBtn, "Copy link");
+    });
+    actionRow.push(prLinkBtn);
+
     if (pr.changes && pr.status !== "merged") {
       const mergeBtn = el("button", { type: "button", textContent: "Owner Merge" });
       mergeBtn.addEventListener("click", async () => {
-        const isLocal = ["localhost", "127.0.0.1"].includes(window.location.hostname);
-        const token = isLocal ? "" : (window.prompt("Enter ADMIN_TOKEN to merge into live version:") || "");
-        if (!isLocal && !token) return;
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const mRes = await fetch(`${base}/pull-requests/${pr.id}/merge`, { method: "POST", headers });
+        if (!state.auth.authorized) {
+          if (state.auth.configured) {
+            ownerAuthForm.hidden = false;
+            ownerAuthStatus.textContent = "Sign in as owner above to merge PRs.";
+            ownerAuthStatus.className = "status-line err";
+            ownerTokenInput.focus();
+          } else {
+            ownerAuthStatus.textContent = "ADMIN_TOKEN is not configured on this Worker yet. Run: npx wrangler secret put ADMIN_TOKEN";
+            ownerAuthStatus.className = "status-line err";
+          }
+          postHeight();
+          return;
+        }
+        const mRes = await fetch(`${base}/pull-requests/${pr.id}/merge`, { method: "POST" });
         const mData = await mRes.json();
         trialBox.hidden = false;
         trialBox.textContent = JSON.stringify(mData, null, 2);
         logTrace(`${state.inspectApp} merge PR #${pr.id}: ok=${mData.ok}`, mData.ok ? "ok" : "deny");
+        if (mRes.status === 403) {
+          await refreshAuthStatus();
+          return;
+        }
         if (mData.ok) {
           await loadFabricPrs();
           const appsRes = await fetch("/api/apps");
@@ -720,17 +923,20 @@ async function loadFabricPrs() {
       actionRow.push(mergeBtn);
     }
 
-    listEl.appendChild(
-      el("div", { className: "queue-item" }, [
-        el("div", { className: "plugin-row-top" }, [
-          el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
-          el("div", { className: "app-card-links" }, actionRow),
-        ]),
-        el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}` }),
-        pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,
-        trialBox,
+    const isFocused = state.focusedPr === pr.id;
+    const card = el("div", { className: isFocused ? "queue-item is-focused" : "queue-item", "data-pr-id": String(pr.id) }, [
+      el("div", { className: "plugin-row-top" }, [
+        el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
+        el("div", { className: "app-card-links" }, actionRow),
       ]),
-    );
+      el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}` }),
+      pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,
+      trialBox,
+    ]);
+    listEl.appendChild(card);
+    if (isFocused && state.ftab === "prs") {
+      requestAnimationFrame(() => card.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+    }
   }
   postHeight();
 }
@@ -770,7 +976,7 @@ function renderAppsGallery() {
     if (app.id === "workbench") continue;
     const inspectBtn = el("button", { type: "button", textContent: "Inspect / PR" });
     inspectBtn.addEventListener("click", () => {
-      openInspectorFor(app.id);
+      openInspectorFor(app.id, { tab: "source", file: null, pr: null, sync: true });
       fabricDrawer.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     const links = [
@@ -795,11 +1001,41 @@ function renderAppsGallery() {
   select.value = state.inspectApp;
 }
 
+function applyUiStateFromUrl() {
+  const ui = parseUiState(window.location.search);
+  state.embed = ui.embed;
+  document.body.classList.toggle("is-embed", ui.embed);
+
+  if (ui.drawer === "customize") {
+    state.drawer = "customize";
+    fabricDrawer.hidden = true;
+    customizeDrawer.hidden = false;
+    renderCustomizeLists();
+  } else if (ui.drawer === "fabric") {
+    openInspectorFor(ui.inspectApp, {
+      tab: ui.tab,
+      file: ui.file,
+      pr: ui.pr,
+      sync: false,
+    });
+  } else {
+    state.drawer = null;
+    customizeDrawer.hidden = true;
+    fabricDrawer.hidden = true;
+  }
+  postHeight();
+}
+
+window.addEventListener("popstate", () => {
+  applyUiStateFromUrl();
+});
+
 // Boot live app
 async function boot() {
   const [manifestRes, appsRes] = await Promise.all([
     fetch("/app/manifest"),
     fetch("/api/apps"),
+    refreshAuthStatus(),
   ]);
   const data = await manifestRes.json();
   const appsData = await appsRes.json();
@@ -811,10 +1047,7 @@ async function boot() {
   if (state.samples[0]) editorEl.value = state.samples[0].source;
   renderAppsGallery();
 
-  const inspectParam = params.get("inspect");
-  if (inspectParam && state.apps.some((a) => a.id === inspectParam)) {
-    openInspectorFor(inspectParam);
-  }
+  applyUiStateFromUrl();
 
   for (const p of state.linkedPlugins) {
     const fileRes = await fetch(`/app/plugins/${p.path.split("/").pop()}`);

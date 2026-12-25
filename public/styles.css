@@ -414,6 +414,32 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.file-btn.active {
+  border-color: var(--accent);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.queue-item.is-focused {
+  border: 2px solid var(--accent);
+  background: var(--surface-2);
+}
+
+.owner-auth-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.owner-auth-bar .row-actions {
+  align-items: center;
+  margin-bottom: 0;
+}
+
 .viewer-bar {
   display: flex;
   flex-wrap: wrap;
