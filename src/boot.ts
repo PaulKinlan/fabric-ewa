@@ -785,7 +785,15 @@ export class Boot extends DurableObject<BootEnv> {
       const hash = await sha256Hex(pluginSource);
       const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:preview:${appId}:pr${prId}:${hash.slice(0, 16)}`, pluginSource);
       const stub = this.facets.get(previewFacet, () => ({ class: PluginClass }));
-      return await stub.fetch(request);
+      const res = await stub.fetch(request);
+      // Buffer response bytes before deleting the ephemeral preview facet in `finally`
+      // so the HTTP stream does not reset mid-response.
+      const body = await res.arrayBuffer();
+      const headers = new Headers(res.headers);
+      headers.set("X-Fabric-Preview-PR", String(prId));
+      headers.set("X-Robots-Tag", "noindex, nofollow");
+      headers.set("Cache-Control", "no-store");
+      return new Response(body, { status: res.status, statusText: res.statusText, headers });
     } finally {
       try { this.facets.delete?.(previewFacet); } catch {}
     }
