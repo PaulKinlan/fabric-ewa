@@ -43,6 +43,38 @@ if (isEmbed) {
 function mountFabricBadge() {
   const slug = detectAppSlug();
   if (!slug || document.getElementById("fabric-ewa-badge")) return;
+  const prId = document.documentElement.dataset.fabricPr;
+
+  if (prId && !document.getElementById("fabric-pr-banner")) {
+    const banner = document.createElement("div");
+    banner.id = "fabric-pr-banner";
+    banner.setAttribute("role", "status");
+    Object.assign(banner.style, {
+      position: "fixed",
+      top: "10px",
+      right: "12px",
+      zIndex: "9999",
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      padding: "5px 10px",
+      borderRadius: "999px",
+      border: "1px solid #f59e0b",
+      background: "#fef3c7",
+      color: "#78350f",
+      font: "600 12px/1.2 system-ui, -apple-system, sans-serif",
+      boxShadow: "0 2px 8px rgba(0,0,0,0.12)",
+    });
+    const label = document.createElement("span");
+    label.textContent = `Previewing PR #${prId} (not live)`;
+    const back = document.createElement("a");
+    back.textContent = "Back to live";
+    back.href = `/demos/${slug}/`;
+    Object.assign(back.style, { color: "#0f4c81", textDecoration: "underline" });
+    banner.appendChild(label);
+    banner.appendChild(back);
+    document.body.appendChild(banner);
+  }
 
   const bar = document.createElement("div");
   bar.id = "fabric-ewa-badge";
@@ -56,10 +88,10 @@ function mountFabricBadge() {
     display: "flex",
     alignItems: "center",
     gap: "6px",
-    padding: "4px 8px",
+    padding: "5px 10px",
     borderRadius: "999px",
     border: "1px solid rgba(128,128,128,0.45)",
-    background: "rgba(17,24,39,0.88)",
+    background: "rgba(17,24,39,0.9)",
     color: "#f9fafb",
     font: "12px/1.2 system-ui, -apple-system, sans-serif",
     backdropFilter: "blur(6px)",
@@ -83,9 +115,9 @@ function mountFabricBadge() {
   sep.textContent = "·";
   sep.style.opacity = "0.5";
 
-  bar.appendChild(makeLink("Fabric", `/demos/${slug}/_fabric`));
+  bar.appendChild(makeLink("Edit via Fabric", `/?inspect=${encodeURIComponent(slug)}`));
   bar.appendChild(sep);
-  bar.appendChild(makeLink("Inspect & PR", `/?inspect=${encodeURIComponent(slug)}`));
+  bar.appendChild(makeLink("/_fabric", `/demos/${slug}/_fabric`));
 
   document.body.appendChild(bar);
 }

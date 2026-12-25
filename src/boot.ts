@@ -732,6 +732,90 @@ export class Boot extends DurableObject<BootEnv> {
     return { ok: true, status: 201, id: row.id, appId, kind, previewDiff };
   }
 
+  async getPullRequestFiles(
+    appId: string,
+    prId: number,
+  ): Promise<{ ok: boolean; status: number; error?: string; files?: Record<string, string> }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const rows = this.sqlExec<{
+      base: number;
+      changes_json: string | null;
+    }>(
+      "SELECT base, changes_json FROM pull_requests WHERE app_id = ? AND id = ?",
+      appId,
+      prId,
+    );
+    if (rows.length === 0) return { ok: false, status: 404, error: `Pull request #${prId} not found in ${appId}.` };
+    const r = rows[0];
+    const baseFiles = await this.getFileBodies(appId, r.base);
+    if (!baseFiles) return { ok: false, status: 404, error: `Base version ${r.base} not found.` };
+
+    let files = baseFiles;
+    if (r.changes_json) {
+      const applied = applyChanges(baseFiles, JSON.parse(r.changes_json));
+      if (!applied.ok) return { ok: false, status: applied.status, error: applied.error };
+      files = applied.files;
+    }
+
+    return { ok: true, status: 200, files };
+  }
+
+  async forwardToPrPreviewServerPlugin(appId: string, prId: number, pluginPath: string, request: Request): Promise<Response> {
+    const loaded = await this.getPullRequestFiles(appId, prId);
+    if (!loaded.ok || !loaded.files) {
+      return Response.json({ error: loaded.error ?? "PR not found." }, { status: loaded.status });
+    }
+    const pluginSource = loaded.files[pluginPath];
+    if (!pluginSource) {
+      return Response.json({ error: `Server plugin ${pluginPath} not found in PR #${prId}.` }, { status: 404 });
+    }
+
+    const liveFacet = `ewa-srv-${appId}`;
+    const previewFacet = `preview-${appId}-pr-${prId}-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      await this.forwardToEwaServerPlugin(appId, pluginPath, new Request("https://fabric-app/_health"));
+      if (typeof this.facets.clone === "function") {
+        this.facets.clone(liveFacet, previewFacet);
+      }
+    } catch {
+      // fall back to fresh ephemeral facet
+    }
+
+    try {
+      const hash = await sha256Hex(pluginSource);
+      const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:preview:${appId}:pr${prId}:${hash.slice(0, 16)}`, pluginSource);
+      const stub = this.facets.get(previewFacet, () => ({ class: PluginClass }));
+      return await stub.fetch(request);
+    } finally {
+      try { this.facets.delete?.(previewFacet); } catch {}
+    }
+  }
+
+  async mergePullRequest(appId: string, prId: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const rows = this.sqlExec<{ id: number; note: string; changes_json: string | null; status: string }>(
+      "SELECT id, note, changes_json, status FROM pull_requests WHERE app_id = ? AND id = ?",
+      appId,
+      prId,
+    );
+    if (rows.length === 0) return { ok: false, status: 404, error: `Pull request #${prId} not found in ${appId}.` };
+    const pr = rows[0];
+    if (pr.status === "merged") return { ok: false, status: 409, error: `Pull request #${prId} is already merged.` };
+    if (!pr.changes_json) return { ok: false, status: 400, error: `Pull request #${prId} is prose-only and has no structured changes to merge.` };
+
+    const live = await this.getLiveVersion(appId);
+    const title = pr.note.split("\n")[0].slice(0, 120);
+    const pub = await this.publishVersion(appId, {
+      base: live.id,
+      note: `Merge PR #${prId}: ${title}`,
+      author,
+      changes: JSON.parse(pr.changes_json),
+    });
+    if (!pub.ok) return pub;
+    this.ctx.storage.sql.exec("UPDATE pull_requests SET status = 'merged' WHERE id = ?", prId);
+    return pub;
+  }
+
   async trialPullRequest(appId: string, prId: number, senderKey: string): Promise<{ ok: boolean; status: number; error?: string; trial?: TrialReport }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
     const allowed = await this.checkRateLimit("trial", senderKey, 25, HOUR_MS, 250);
@@ -850,6 +934,11 @@ export class Boot extends DurableObject<BootEnv> {
               inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
             },
             {
+              name: "merge_pr",
+              description: "Merge a queued patch pull request onto the live version after running pre-publish trials.",
+              inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
+            },
+            {
               name: "publish",
               description: "Trial and publish changes on top of base version.",
               inputSchema: {
@@ -892,6 +981,10 @@ export class Boot extends DurableObject<BootEnv> {
       }
       if (name === "trial_pr") {
         const res = await this.trialPullRequest(appId, Number(args.id), "owner-mcp");
+        return textResult(res, !res.ok);
+      }
+      if (name === "merge_pr") {
+        const res = await this.mergePullRequest(appId, Number(args.id), author);
         return textResult(res, !res.ok);
       }
       if (name === "publish") {

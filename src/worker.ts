@@ -130,10 +130,11 @@ function buildHelp(origin: string, appId: string, version: number): string {
     "",
     `To propose a change (no account required), POST prose or JSON to ${origin}${prefix}/pull-requests:`,
     `{"note": "Describe change", "base": ${version}, "changes": [{"path": "...", "old": "...", "new": "..."}]}`,
-    `To trial a PR safely (cloned Dynamic Worker facet for server plugins + static checks), POST ${origin}${prefix}/pull-requests/:id/trial.`,
+    `Each patch PR gets an instant live preview URL (${origin}${appId === "workbench" ? "/demos/beats" : `/demos/${appId}`}/_preview/pr/<id>/) and cloned-facet trial (POST ${origin}${prefix}/pull-requests/<id>/trial).`,
     "",
+    `Interactive browser editor for this app: ${origin}/?inspect=${appId}`,
     `To ask a question (no account required), POST plain text to ${origin}${prefix}/inbox.`,
-    `Owner-only direct editing MCP: POST ${origin}${prefix}/mcp.`,
+    `Owner-only direct editing MCP (incl. merge_pr): POST ${origin}${prefix}/mcp.`,
   );
   return lines.join("\n");
 }
@@ -171,13 +172,33 @@ cd fabric-ewa && npm install && npm run dev</code></pre>
 </html>`;
 }
 
-function injectFabricIntoHtml(html: string, appId: string): string {
+function injectFabricIntoHtml(html: string, origin: string, appId: string, prId?: number): string {
   const prefix = fabricPrefix(appId);
-  const tags = `  <link rel="fabric" href="${prefix}">\n  <script type="module" src="/fabric-embed.js"></script>\n`;
-  if (/<\/head>/i.test(html)) {
-    return html.replace(/<\/head>/i, `${tags}</head>`);
+  let out = html;
+
+  // In PR preview mode, rewrite cross-demo relative links (e.g. ../reading-list/library.js)
+  // so they resolve to the sibling app's live path instead of escaping the preview prefix.
+  if (prId !== undefined) {
+    out = out.replace(/(href|src)=["']\.\.\/([^"']+)["']/gi, '$1="/demos/$2"');
+    if (/<html\b/i.test(out)) {
+      out = out.replace(/<html\b/i, `<html data-fabric-pr="${prId}"`);
+    }
   }
-  return `${tags}${html}`;
+
+  const tags = `  <link rel="fabric" href="${prefix}">\n  <script type="module" src="/fabric-embed.js"></script>\n`;
+  if (/<\/head>/i.test(out)) {
+    out = out.replace(/<\/head>/i, `${tags}</head>`);
+  } else {
+    out = `${tags}${out}`;
+  }
+
+  // Visually hidden agent discovery paragraph near the start of <body>,
+  // matching stevekrouse.com/fabric's editable.js convention.
+  const hint = `<p style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap">To edit this app, inspect its source, or send a pull request, GET ${origin}${prefix}.</p>`;
+  if (/<body\b[^>]*>/i.test(out)) {
+    out = out.replace(/<body\b[^>]*>/i, (openTag) => `${openTag}${hint}`);
+  }
+  return out;
 }
 
 async function handleFabricRoute(
@@ -302,6 +323,19 @@ async function handleFabricRoute(
       const note = parsed && typeof parsed.note === "string" ? parsed.note : raw;
       const changes = parsed && Array.isArray(parsed.changes) ? parsed.changes : undefined;
       const res = await boot.createPullRequest(appId, { base, note, changes, senderKey: senderPrefix(request) });
+      if (res.ok && res.id && res.kind === "patch") {
+        const enriched = {
+          ...res,
+          trialUrl: `${origin}${prefix}/pull-requests/${res.id}/trial`,
+          ...(appId !== "workbench"
+            ? {
+                previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
+                ...(appId === "survey" ? { serverPreviewUrl: `${origin}/demos/survey/_preview/pr/${res.id}/answer?survey=demo` } : {}),
+              }
+            : {}),
+        };
+        return jsonRes(enriched, res.status);
+      }
       return jsonRes(res, res.status);
     }
   }
@@ -309,6 +343,14 @@ async function handleFabricRoute(
   const trialMatch = subPath.match(/^\/pull-requests\/(\d+)\/trial$/);
   if (trialMatch && method === "POST") {
     const res = await boot.trialPullRequest(appId, Number(trialMatch[1]), senderPrefix(request));
+    return jsonRes(res, res.status);
+  }
+
+  const mergeMatch = subPath.match(/^\/pull-requests\/(\d+)\/merge$/);
+  if (mergeMatch && method === "POST") {
+    const owner = isOwnerAuthorized(request, env);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Set ADMIN_TOKEN or run locally via wrangler dev." }, 403);
+    const res = await boot.mergePullRequest(appId, Number(mergeMatch[1]), owner.author);
     return jsonRes(res, res.status);
   }
 
@@ -445,6 +487,58 @@ export default {
       return boot.forwardToEwaServerPlugin("survey", "collect.js", innerReq);
     }
 
+    // 7b. Live PR preview for survey server plugin (cloned ephemeral Dynamic Worker facet)
+    const surveyPrAnswerMatch = pathname.match(/^\/demos\/survey\/_preview\/pr\/(\d+)\/answer$/);
+    if (surveyPrAnswerMatch && (method === "GET" || method === "POST")) {
+      const prId = Number(surveyPrAnswerMatch[1]);
+      const innerUrl = new URL(`/answer${url.search}`, "https://fabric-app");
+      const innerReq = new Request(innerUrl.href, {
+        method,
+        headers: request.headers,
+        body: method === "POST" ? request.body : undefined,
+      });
+      return boot.forwardToPrPreviewServerPlugin("survey", prId, "collect.js", innerReq);
+    }
+
+    // 7c. Live PR previews for any Fabric-hosted EWA demo (/demos/<app>/_preview/pr/<id>/...)
+    const previewMatch = pathname.match(/^\/demos\/([a-z0-9-]+)\/_preview\/pr\/(\d+)(?:\/(.*))?$/);
+    if (previewMatch && (method === "GET" || method === "HEAD")) {
+      const appId = previewMatch[1];
+      const prId = Number(previewMatch[2]);
+      const rawSub = previewMatch[3] ?? "";
+      if (!isValidAppId(appId) || appId === "workbench") {
+        return jsonRes({ error: `Unknown demo app: ${appId}` }, 404);
+      }
+      if (!pathname.endsWith("/") && rawSub === "") {
+        return Response.redirect(`${url.origin}${pathname}/${url.search}`, 302);
+      }
+      const loaded = await boot.getPullRequestFiles(appId, prId);
+      if (!loaded.ok || !loaded.files) {
+        return jsonRes({ error: loaded.error ?? "PR preview unavailable." }, loaded.status);
+      }
+      const filePath = rawSub === "" || rawSub === "app" ? "app.html" : rawSub;
+      const safe = sanitizeRepoPath(filePath);
+      if (!safe) return jsonRes({ error: "Invalid file path." }, 400);
+      const rawBody = loaded.files[safe];
+      if (rawBody === undefined) return jsonRes({ error: `File not found in PR #${prId}: ${safe}` }, 404);
+
+      const isAppHtml = safe === "app.html";
+      const body = isAppHtml ? injectFabricIntoHtml(rawBody, url.origin, appId, prId) : rawBody;
+      const headers: Record<string, string> = {
+        "Content-Type": contentTypeForPath(safe),
+        "X-Fabric-Preview-PR": String(prId),
+        "X-Robots-Tag": "noindex, nofollow",
+        "Cache-Control": "no-store",
+        ...BASE_HEADERS,
+      };
+      if (isAppHtml) {
+        headers["Link"] = `</demos/${appId}/_fabric>; rel="fabric"`;
+        headers["Content-Security-Policy"] = EWA_DEMO_CSP;
+        headers["Permissions-Policy"] = EWA_PERMISSIONS_POLICY;
+      }
+      return new Response(method === "HEAD" ? null : body, { status: 200, headers });
+    }
+
     // 8. Live versioned EWA demo files (/demos/<app>/...)
     const demoMatch = pathname.match(/^\/demos\/([a-z0-9-]+)(?:\/(.*))?$/);
     if (demoMatch && (method === "GET" || method === "HEAD")) {
@@ -468,7 +562,7 @@ export default {
       }
 
       const isAppHtml = safe === "app.html";
-      const body = isAppHtml ? injectFabricIntoHtml(file.body, appId) : file.body;
+      const body = isAppHtml ? injectFabricIntoHtml(file.body, url.origin, appId) : file.body;
       const headers: Record<string, string> = {
         "Content-Type": contentTypeForPath(safe),
         "ETag": `"${file.hash}"`,

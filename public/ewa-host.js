@@ -520,13 +520,18 @@ function fabricBaseFor(appId) {
 
 function openInspectorFor(appId) {
   state.inspectApp = appId;
+  state.editingPath = null;
+  state.editingOriginal = "";
   const sel = document.getElementById("fabric-app-select");
   if (sel) sel.value = appId;
   inboxConv = null;
   clearNode(document.getElementById("fabric-inbox-log"));
   document.getElementById("fabric-file-path").textContent = "Select a file";
   document.getElementById("fabric-file-hash").textContent = "";
-  document.getElementById("fabric-file-body").textContent = "";
+  document.getElementById("fabric-file-editor").value = "";
+  document.getElementById("fabric-pr-note").value = "";
+  document.getElementById("fabric-editor-status").textContent = "";
+  clearNode(document.getElementById("fabric-editor-links"));
   fabricDrawer.hidden = false;
   customizeDrawer.hidden = true;
   loadFabricSource();
@@ -545,18 +550,101 @@ async function loadFabricSource() {
   const base = fabricBaseFor(state.inspectApp);
   const res = await fetch(`${base}/source/live`);
   const files = await res.json();
-  for (const [path, hash] of Object.entries(files)) {
+  const paths = Object.keys(files);
+  for (const path of paths) {
+    const hash = files[path];
     const btn = el("button", { type: "button", className: "file-btn", textContent: path });
     btn.addEventListener("click", async () => {
+      state.editingPath = path;
       document.getElementById("fabric-file-path").textContent = path;
       document.getElementById("fabric-file-hash").textContent = `sha256: ${hash}`;
       const fRes = await fetch(`${base}/source/live/${path.split("/").map(encodeURIComponent).join("/")}`);
-      document.getElementById("fabric-file-body").textContent = await fRes.text();
+      const body = await fRes.text();
+      state.editingOriginal = body;
+      document.getElementById("fabric-file-editor").value = body;
+      document.getElementById("fabric-editor-status").textContent = "";
+      clearNode(document.getElementById("fabric-editor-links"));
       postHeight();
     });
     listEl.appendChild(btn);
   }
 }
+
+document.getElementById("fabric-new-file-btn").addEventListener("click", () => {
+  const suggested = state.inspectApp === "workbench" ? "client/plugins/my-plugin.js" : "samples/my-remix.js";
+  const path = window.prompt("New file path inside this app:", suggested);
+  if (!path || !path.trim()) return;
+  const clean = path.trim().replace(/^\/+/, "");
+  state.editingPath = clean;
+  state.editingOriginal = "";
+  document.getElementById("fabric-file-path").textContent = `${clean} (new file)`;
+  document.getElementById("fabric-file-hash").textContent = "";
+  document.getElementById("fabric-file-editor").value =
+    `export const manifest = {\n  "id": "my-remix",\n  "name": "My Remix",\n  "permissions": ["ui"]\n};\n\nexport default function (ctx) {\n}\n`;
+  document.getElementById("fabric-pr-note").value = `Add ${clean}`;
+  postHeight();
+});
+
+document.getElementById("fabric-submit-pr-btn").addEventListener("click", async () => {
+  const statusEl = document.getElementById("fabric-editor-status");
+  const linksEl = document.getElementById("fabric-editor-links");
+  clearNode(linksEl);
+  if (!state.editingPath) {
+    statusEl.textContent = "Select a file (or click + New File) first.";
+    statusEl.className = "status-line err";
+    return;
+  }
+  const content = document.getElementById("fabric-file-editor").value;
+  if (content === state.editingOriginal) {
+    statusEl.textContent = "No edits detected yet — modify the file before submitting a PR.";
+    statusEl.className = "status-line err";
+    return;
+  }
+  const note = document.getElementById("fabric-pr-note").value.trim() || `Update ${state.editingPath}`;
+  const base = fabricBaseFor(state.inspectApp);
+  const appMeta = state.apps.find((a) => a.id === state.inspectApp);
+  const baseVersion = appMeta ? appMeta.version : 1;
+
+  statusEl.textContent = `Submitting PR for ${state.editingPath}…`;
+  statusEl.className = "status-line";
+
+  const res = await fetch(`${base}/pull-requests`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      note,
+      base: baseVersion,
+      changes: [{ path: state.editingPath, new: content }],
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    statusEl.textContent = `PR failed (${res.status}): ${data.error ?? "Rejected"}`;
+    statusEl.className = "status-line err";
+    return;
+  }
+
+  // Automatically trigger trial on the submitted PR.
+  let trialOk = null;
+  if (data.trialUrl) {
+    const tRes = await fetch(data.trialUrl, { method: "POST" });
+    const tData = await tRes.json();
+    trialOk = tData.ok;
+  }
+
+  statusEl.textContent = `Queued PR #${data.id}${trialOk === true ? " · Trial PASSED" : trialOk === false ? " · Trial FAILED" : ""}!`;
+  statusEl.className = trialOk === false ? "status-line err" : "status-line ok";
+  logTrace(`${state.inspectApp} PR #${data.id} queued (trial=${String(trialOk)})`, trialOk === false ? "deny" : "ok");
+
+  if (data.previewUrl) {
+    linksEl.appendChild(el("a", { href: data.previewUrl, target: "_blank", rel: "noopener", className: "preview-link", textContent: `Open Live Preview (PR #${data.id}) ↗` }));
+  }
+  if (data.serverPreviewUrl) {
+    linksEl.appendChild(el("a", { href: data.serverPreviewUrl, target: "_blank", rel: "noopener", className: "preview-link", textContent: "Preview Survey Route ↗" }));
+  }
+  await loadFabricPrs();
+  postHeight();
+});
 
 async function loadFabricPrs() {
   const listEl = document.getElementById("fabric-pr-list");
@@ -586,11 +674,57 @@ async function loadFabricPrs() {
       logTrace(`${state.inspectApp} PR #${pr.id} trial: ok=${tData.ok}`, tData.ok ? "ok" : "deny");
       postHeight();
     });
+    const actionRow = [];
+    if (pr.changes && state.inspectApp !== "workbench") {
+      actionRow.push(
+        el("a", {
+          href: `/demos/${state.inspectApp}/_preview/pr/${pr.id}/`,
+          target: "_blank",
+          rel: "noopener",
+          className: "preview-link",
+          textContent: "Live Preview ↗",
+        }),
+      );
+      if (state.inspectApp === "survey") {
+        actionRow.push(
+          el("a", {
+            href: `/demos/survey/_preview/pr/${pr.id}/answer?survey=demo`,
+            target: "_blank",
+            rel: "noopener",
+            className: "preview-link",
+            textContent: "Survey Route ↗",
+          }),
+        );
+      }
+    }
+    if (pr.changes) actionRow.push(trialBtn);
+    if (pr.changes && pr.status !== "merged") {
+      const mergeBtn = el("button", { type: "button", textContent: "Owner Merge" });
+      mergeBtn.addEventListener("click", async () => {
+        const isLocal = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+        const token = isLocal ? "" : (window.prompt("Enter ADMIN_TOKEN to merge into live version:") || "");
+        if (!isLocal && !token) return;
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const mRes = await fetch(`${base}/pull-requests/${pr.id}/merge`, { method: "POST", headers });
+        const mData = await mRes.json();
+        trialBox.hidden = false;
+        trialBox.textContent = JSON.stringify(mData, null, 2);
+        logTrace(`${state.inspectApp} merge PR #${pr.id}: ok=${mData.ok}`, mData.ok ? "ok" : "deny");
+        if (mData.ok) {
+          await loadFabricPrs();
+          const appsRes = await fetch("/api/apps");
+          state.apps = (await appsRes.json()).apps || state.apps;
+          renderAppsGallery();
+        }
+      });
+      actionRow.push(mergeBtn);
+    }
+
     listEl.appendChild(
       el("div", { className: "queue-item" }, [
         el("div", { className: "plugin-row-top" }, [
           el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
-          trialBtn,
+          el("div", { className: "app-card-links" }, actionRow),
         ]),
         el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}` }),
         pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,

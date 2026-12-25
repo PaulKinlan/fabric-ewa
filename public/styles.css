@@ -456,6 +456,29 @@ pre {
   background: var(--bg);
 }
 
+.file-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preview-link {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  background: var(--surface-2);
+  text-decoration: none;
+}
+
+.preview-link:hover {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
 .inline-label {
   display: inline-flex;
   align-items: center;

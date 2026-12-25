@@ -100,13 +100,24 @@
 
       <div data-fpanel="source">
         <div class="split">
-          <div id="fabric-file-list" class="file-list"></div>
+          <div class="file-col">
+            <div class="row-actions">
+              <button type="button" id="fabric-new-file-btn" class="small-btn">+ New File</button>
+            </div>
+            <div id="fabric-file-list" class="file-list"></div>
+          </div>
           <div class="file-viewer">
             <div class="viewer-bar">
               <strong id="fabric-file-path">Select a file</strong>
               <code id="fabric-file-hash"></code>
             </div>
-            <pre><code id="fabric-file-body"></code></pre>
+            <textarea id="fabric-file-editor" rows="16" spellcheck="false" placeholder="Select a file from the left (or click + New File) to edit and send a Fabric PR with an instant live preview…"></textarea>
+            <div class="row-form">
+              <input id="fabric-pr-note" type="text" placeholder="Short PR note (e.g. Change Beat Pad title or add a plugin)">
+              <button type="button" id="fabric-submit-pr-btn" class="primary">Submit PR &amp; Preview Live</button>
+            </div>
+            <div id="fabric-editor-status" class="status-line" aria-live="polite"></div>
+            <div id="fabric-editor-links" class="row-actions"></div>
           </div>
         </div>
       </div>
