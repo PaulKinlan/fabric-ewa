@@ -110,7 +110,9 @@ test("public/sw.js bypasses Fabric, preview, API, and server-plugin routes and m
   assert.ok(swSrc.includes("function isFabricBypass(pathname)"), "Expected isFabricBypass helper");
   assert.ok(swSrc.includes("if (isFabricBypass(url.pathname)) return;"), "Expected fetch handler bypass");
   assert.ok(swSrc.includes("if (isFabricBypass(url.pathname)) return port.postMessage(false);"), "Expected sw:screen bypass");
-  assert.ok(swSrc.includes('!path.startsWith("/demos/")'), "Expected /demos/ to be network-first");
+  assert.ok(swSrc.includes('const CACHE = "platform-v2";'), "Expected CACHE bump to platform-v2");
+  assert.ok(swSrc.includes("caches.keys()"), "Expected activate handler to evict old caches");
+  assert.ok(swSrc.includes('return path.startsWith("/assets/")'), "Expected cacheFirst restricted to immutable platform assets");
 
   const match = swSrc.match(/function isFabricBypass\(pathname\)\s*\{[\s\S]*?\n\}/);
   assert.ok(match, "Could not extract isFabricBypass body");
@@ -138,6 +140,7 @@ test("public/sw.js bypasses Fabric, preview, API, and server-plugin routes and m
 
   const headers = fs.readFileSync(path.join(root, "public/_headers"), "utf8");
   assert.match(headers, /^\/sw\.js\s*\n\s*Cache-Control:\s*no-cache/m);
+  assert.match(headers, /^\/ewa-host\.js\s*\n\s*Cache-Control:\s*no-cache/m);
 });
 
 test("ui-state parses and serializes deep links cleanly", () => {

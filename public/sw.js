@@ -21,10 +21,10 @@ import { onNotificationClick, onNotifyMessage } from "./sw/notifications.js";
 import { onPush, onSubscriptionChange } from "./sw/push.js";
 import { keepParts } from "./sw/parts.js";
 
-const CACHE = "platform-v1";
+const CACHE = "platform-v2";
 
 self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener("activate", (event) => event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));
 // A click on a notification the worker showed, even after every tab closed (sw/notifications.js).
 self.addEventListener("notificationclick", onNotificationClick);
 // A notification from a space's server, which arrives with every tab closed (sw/push.js).
@@ -265,7 +265,7 @@ function cacheFirst(request) {
   // server can't be reached the kept copy still answers.
   if (request.cache === "reload") return false;
   const path = new URL(request.url).pathname;
-  return !path.startsWith("/s/") && !path.startsWith("/auth/") && !path.startsWith("/demos/") && !path.startsWith("/app/") && path !== "/" && path !== "/index.html";
+  return path.startsWith("/assets/") || path.startsWith("/platform/") || path.startsWith("/std/") || path.startsWith("/elements/") || path.startsWith("/vendor/");
 }
 
 /**

@@ -97,9 +97,21 @@ self.addEventListener("fetch", (event) => {
   );
 
   replaceExact(
+    "cache version bump",
+    `const CACHE = "platform-v1";`,
+    `const CACHE = "platform-v2";`,
+  );
+
+  replaceExact(
+    "activate cache cleanup",
+    `self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));`,
+    `self.addEventListener("activate", (event) => event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())));`,
+  );
+
+  replaceExact(
     "cacheFirst policy",
     `  return !path.startsWith("/s/") && !path.startsWith("/auth/");`,
-    `  return !path.startsWith("/s/") && !path.startsWith("/auth/") && !path.startsWith("/demos/") && !path.startsWith("/app/") && path !== "/" && path !== "/index.html";`,
+    `  return path.startsWith("/assets/") || path.startsWith("/platform/") || path.startsWith("/std/") || path.startsWith("/elements/") || path.startsWith("/vendor/");`,
   );
 
   fs.writeFileSync(swPath, src, "utf8");
@@ -122,6 +134,21 @@ const headersContent = `# Plugin workers: no network unless the plugin has the \
   Cache-Control: no-cache
 
 /sw/*
+  Cache-Control: no-cache
+
+/ewa-host.js
+  Cache-Control: no-cache
+
+/ui-state.js
+  Cache-Control: no-cache
+
+/passkey-auth.js
+  Cache-Control: no-cache
+
+/fabric-embed.js
+  Cache-Control: no-cache
+
+/styles.css
   Cache-Control: no-cache
 
 /*

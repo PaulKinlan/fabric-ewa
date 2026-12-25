@@ -14,6 +14,21 @@
 /sw/*
   Cache-Control: no-cache
 
+/ewa-host.js
+  Cache-Control: no-cache
+
+/ui-state.js
+  Cache-Control: no-cache
+
+/passkey-auth.js
+  Cache-Control: no-cache
+
+/fabric-embed.js
+  Cache-Control: no-cache
+
+/styles.css
+  Cache-Control: no-cache
+
 /*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
