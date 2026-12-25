@@ -48,6 +48,13 @@ function getBoot(env: Env): DurableObjectStub<Boot> {
   return env.BOOT.get(env.BOOT.idFromName("main-v2"));
 }
 
+function publicCorsHeaders(request: Request): Record<string, string> {
+  if (request.headers.get("authorization")) return {};
+  const cookies = request.headers.get("cookie");
+  if (parseCookie(cookies, SESSION_COOKIE_NAME) || parseCookie(cookies, OWNER_COOKIE_NAME)) return {};
+  return { "Access-Control-Allow-Origin": "*" };
+}
+
 function jsonRes(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -302,6 +309,10 @@ curl -sS ${origin}${prefix}/data/${version}</code></pre>
       <pre><code>git clone https://github.com/PaulKinlan/fabric-ewa.git
 cd fabric-ewa && npm install && npm run dev</code></pre>
     </section>
+    <section class="panel">
+      <h2>3. Service Worker note</h2>
+      <p>If your app registers a scope-<code>/</code> Service Worker for offline caching or client-side routing, bypass <code>/_fabric</code>, <code>/_fabric/*</code>, and <code>/_preview/*</code> in its <code>fetch</code> handler so navigations always reach the Worker.</p>
+    </section>
   </main>
 </body>
 </html>`;
@@ -356,11 +367,13 @@ async function handleFabricRoute(
   if ((subPath === "" || subPath === "/") && method === "GET") {
     const live = await boot.getLiveVersion(appId);
     const help = buildHelp(origin, appId, live.id);
+    const appUrl = appId === "workbench" ? `${origin}/` : `${origin}/demos/${appId}/`;
+    const cors = publicCorsHeaders(request);
     const wantsJson = url.searchParams.get("format") === "json" || /\bjson\b/i.test(request.headers.get("accept") ?? "");
     if (wantsJson) {
       return jsonRes(
         {
-          app: appId,
+          app: appUrl,
           version: String(live.id),
           source: `${prefix}/source/${live.id}`,
           data: `${prefix}/data/${live.id}`,
@@ -371,10 +384,10 @@ async function handleFabricRoute(
           help,
         },
         200,
-        { Vary: "Accept" },
+        { Vary: "Accept", ...cors },
       );
     }
-    return textRes(help, 200, { Vary: "Accept" });
+    return textRes(help, 200, { Vary: "Accept", ...cors });
   }
 
   // Passkey & account auth endpoints (workbench root only)
@@ -643,7 +656,7 @@ async function handleFabricRoute(
     }
     if (!sourceMatch[2]) {
       const manifest = await boot.getSourceManifest(appId, vArg);
-      return manifest ? jsonRes(manifest.files) : jsonRes({ error: "Version not found." }, 404);
+      return manifest ? jsonRes(manifest.files, 200, publicCorsHeaders(request)) : jsonRes({ error: "Version not found." }, 404);
     }
     let decoded: string;
     try {
@@ -663,6 +676,7 @@ async function handleFabricRoute(
         "X-Fabric-Version": String(file.version),
         "Cache-Control": vArg === "live" ? "no-cache" : "public, max-age=31536000, immutable",
         ...BASE_HEADERS,
+        ...publicCorsHeaders(request),
       },
     });
   }
@@ -675,7 +689,7 @@ async function handleFabricRoute(
       return jsonRes({ error: "Invalid version identifier." }, 400);
     }
     const exported = await boot.getPublicData(appId, vArg);
-    return exported ? jsonRes(exported) : jsonRes({ error: "Version not found." }, 404);
+    return exported ? jsonRes(exported, 200, publicCorsHeaders(request)) : jsonRes({ error: "Version not found." }, 404);
   }
 
   if (subPath === "/pull-requests") {
@@ -704,21 +718,40 @@ async function handleFabricRoute(
         changes,
         senderKey: senderPrefix(request),
       });
-      if (res.ok && res.id && res.kind === "patch") {
-        const enriched = {
-          ...res,
-          trialUrl: `${origin}${prefix}/pull-requests/${res.id}/trial`,
-          ...(appId !== "workbench"
-            ? {
-                previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
-                ...(appId === "survey" ? { serverPreviewUrl: `${origin}/demos/survey/_preview/pr/${res.id}/answer?survey=demo` } : {}),
-              }
-            : {}),
-        };
-        return jsonRes(enriched, res.status);
+      if (!res.ok || !res.id) {
+        return jsonRes({ error: res.error ?? "Rejected" }, res.status);
       }
-      return jsonRes(res, res.status);
+      const statusUrl = `${origin}${prefix}/pull-requests/${res.id}/status?token=${encodeURIComponent(res.statusToken ?? "")}`;
+      const enriched = {
+        ok: true,
+        id: res.id,
+        status: "open",
+        statusUrl,
+        appId: res.appId,
+        kind: res.kind,
+        previewDiff: res.previewDiff,
+        ...(res.kind === "patch"
+          ? {
+              trialUrl: `${origin}${prefix}/pull-requests/${res.id}/trial`,
+              ...(appId !== "workbench"
+                ? {
+                    previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
+                    ...(appId === "survey" ? { serverPreviewUrl: `${origin}/demos/survey/_preview/pr/${res.id}/answer?survey=demo` } : {}),
+                  }
+                : {}),
+            }
+          : {}),
+      };
+      return jsonRes(enriched, 201);
     }
+  }
+
+  const prStatusMatch = subPath.match(/^\/pull-requests\/(\d+)\/status$/);
+  if (prStatusMatch && method === "GET") {
+    const token = url.searchParams.get("token") ?? "";
+    const res = await boot.getPullRequestStatus(appId, Number(prStatusMatch[1]), token);
+    if (!res.ok) return jsonRes({ error: res.error ?? "Pull request status not found." }, res.status);
+    return jsonRes({ id: res.id, status: res.prStatus, version: res.version ?? null }, 200, publicCorsHeaders(request));
   }
 
   const trialMatch = subPath.match(/^\/pull-requests\/(\d+)\/trial$/);
@@ -737,10 +770,12 @@ async function handleFabricRoute(
 
   if (subPath === "/inbox" && method === "POST") {
     const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
-    if (raw === null) return textRes("Question exceeds 20 KB.", 413);
+    if (raw === null) return jsonRes({ error: "Question exceeds 20 KB." }, 413);
     const res = await boot.postInbox(appId, { body: raw, senderKey: senderPrefix(request) });
-    if (!res.ok || !res.conversation) return textRes(res.error ?? "Rejected", res.status);
-    return textRes(`${res.reply}\n\n---\nThread: ${origin}${prefix}/inbox/${res.conversation}`, 200, {
+    if (!res.ok || !res.conversation) return jsonRes({ error: res.error ?? "Rejected" }, res.status);
+    const threadUrl = `${origin}${prefix}/inbox/${res.conversation}`;
+    return textRes(`${res.reply}\n\n---\nThread: ${threadUrl}`, 200, {
+      "Location": threadUrl,
       "X-Fabric-Conversation": res.conversation,
     });
   }
@@ -748,18 +783,27 @@ async function handleFabricRoute(
   const threadMatch = subPath.match(/^\/inbox\/([a-f0-9]{16,64})$/);
   if (threadMatch) {
     const conversation = threadMatch[1];
+    const threadUrl = `${origin}${prefix}/inbox/${conversation}`;
     if (method === "GET") {
       const msgs = await boot.getInboxThread(appId, conversation);
       if (!msgs) return jsonRes({ error: "No such conversation." }, 404);
-      if (/\bjson\b/i.test(request.headers.get("accept") ?? "")) return jsonRes({ conversation, messages: msgs });
-      return textRes(msgs.map((m) => `[${m.author}] ${new Date(m.at).toISOString()}\n${m.body}`).join("\n\n---\n\n"));
+      if (/\bjson\b/i.test(request.headers.get("accept") ?? "")) {
+        return jsonRes({ conversation, messages: msgs }, 200, { "Location": threadUrl });
+      }
+      return textRes(msgs.map((m) => `[${m.author}] ${new Date(m.at).toISOString()}\n${m.body}`).join("\n\n---\n\n"), 200, {
+        "Location": threadUrl,
+        "X-Fabric-Conversation": conversation,
+      });
     }
     if (method === "POST") {
       const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
-      if (raw === null) return textRes("Question exceeds 20 KB.", 413);
+      if (raw === null) return jsonRes({ error: "Question exceeds 20 KB." }, 413);
       const res = await boot.postInbox(appId, { conversation, body: raw, senderKey: senderPrefix(request) });
-      if (!res.ok) return textRes(res.error ?? "Rejected", res.status);
-      return textRes(res.reply ?? "", 200, { "X-Fabric-Conversation": conversation });
+      if (!res.ok) return jsonRes({ error: res.error ?? "Rejected" }, res.status);
+      return textRes(res.reply ?? "", 200, {
+        "Location": threadUrl,
+        "X-Fabric-Conversation": conversation,
+      });
     }
   }
 

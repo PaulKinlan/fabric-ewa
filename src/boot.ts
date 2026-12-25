@@ -11,7 +11,7 @@ import {
   verifyPasskeyAssertion,
   verifyPasskeyRegistration,
 } from "./passkeys.ts";
-import { applyChanges, parsePluginManifest, type PluginManifest, sha256Hex } from "./protocol.ts";
+import { applyChanges, constantTimeEqual, parsePluginManifest, type PluginManifest, sha256Hex } from "./protocol.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
 
 export interface BootEnv {
@@ -225,6 +225,16 @@ export class Boot extends DurableObject<BootEnv> {
     `);
     try {
       this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN author TEXT");
+    } catch {
+      // Column already exists on migrated databases.
+    }
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN status_token TEXT");
+    } catch {
+      // Column already exists on migrated databases.
+    }
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN merged_version INTEGER");
     } catch {
       // Column already exists on migrated databases.
     }
@@ -767,7 +777,7 @@ export class Boot extends DurableObject<BootEnv> {
       author: r.author ?? null,
       changes: r.changes_json ? JSON.parse(r.changes_json) : null,
       previewDiff: r.preview_diff,
-      status: r.status,
+      status: r.status === "queued" ? "open" : r.status,
       lastTrial: r.last_trial_json ? JSON.parse(r.last_trial_json) : null,
       at: r.at,
     }));
@@ -779,7 +789,7 @@ export class Boot extends DurableObject<BootEnv> {
     author?: string;
     changes?: unknown[];
     senderKey: string;
-  }): Promise<{ ok: boolean; status: number; error?: string; id?: number; appId?: string; kind?: string; previewDiff?: string | null }> {
+  }): Promise<{ ok: boolean; status: number; error?: string; id?: number; appId?: string; kind?: string; previewDiff?: string | null; statusToken?: string }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
     const allowed = await this.checkRateLimit("pr", input.senderKey, 30, DAY_MS, 300);
     if (!allowed) return { ok: false, status: 429, error: "Daily PR limit reached." };
@@ -802,10 +812,11 @@ export class Boot extends DurableObject<BootEnv> {
     const cleanNote = input.note.trim().slice(0, 8000);
     if (!cleanNote) return { ok: false, status: 400, error: "Provide a non-empty pull request description." };
     const cleanAuthor = input.author ? input.author.trim().slice(0, 64) : null;
+    const statusToken = generateBase64UrlId(24);
 
     const [row] = this.sqlExec<{ id: number }>(
-      `INSERT INTO pull_requests (app_id, base, kind, note, author, changes_json, preview_diff, status, at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?) RETURNING id`,
+      `INSERT INTO pull_requests (app_id, base, kind, note, author, changes_json, preview_diff, status, status_token, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?) RETURNING id`,
       appId,
       input.base,
       kind,
@@ -813,9 +824,36 @@ export class Boot extends DurableObject<BootEnv> {
       cleanAuthor,
       changesJson,
       previewDiff,
+      statusToken,
       Date.now(),
     );
-    return { ok: true, status: 201, id: row.id, appId, kind, previewDiff };
+    return { ok: true, status: 201, id: row.id, appId, kind, previewDiff, statusToken };
+  }
+
+  async getPullRequestStatus(
+    appId: string,
+    prId: number,
+    token: string,
+  ): Promise<{ ok: boolean; status: number; error?: string; id?: number; prStatus?: "open" | "merged" | "closed"; version?: number | null }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    if (!token) return { ok: false, status: 404, error: "Pull request status not found." };
+    const rows = this.sqlExec<{
+      id: number;
+      status: string;
+      status_token: string | null;
+      merged_version: number | null;
+    }>(
+      "SELECT id, status, status_token, merged_version FROM pull_requests WHERE app_id = ? AND id = ? LIMIT 1",
+      appId,
+      prId,
+    );
+    if (rows.length === 0 || !rows[0].status_token || !constantTimeEqual(token, rows[0].status_token)) {
+      return { ok: false, status: 404, error: "Pull request status not found." };
+    }
+    const r = rows[0];
+    const prStatus: "open" | "merged" | "closed" =
+      r.status === "merged" ? "merged" : r.status === "closed" ? "closed" : "open";
+    return { ok: true, status: 200, id: r.id, prStatus, version: r.merged_version ?? null };
   }
 
   async getPullRequestFiles(
@@ -906,7 +944,7 @@ export class Boot extends DurableObject<BootEnv> {
       changes: JSON.parse(pr.changes_json),
     });
     if (!pub.ok) return pub;
-    this.ctx.storage.sql.exec("UPDATE pull_requests SET status = 'merged' WHERE id = ?", prId);
+    this.ctx.storage.sql.exec("UPDATE pull_requests SET status = 'merged', merged_version = ? WHERE id = ?", pub.version ?? null, prId);
     return pub;
   }
 
