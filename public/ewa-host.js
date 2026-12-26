@@ -1081,11 +1081,11 @@ async function loadFabricPrs() {
     if (pr.changes && state.inspectApp !== "workbench") {
       actionRow.push(
         el("a", {
-          href: `/demos/${state.inspectApp}/_preview/pr/${pr.id}/`,
+          href: `/demos/${state.inspectApp}/_preview/pr/${pr.id}/shell`,
           target: "_blank",
           rel: "noopener",
           className: "preview-link",
-          textContent: "Live Preview ↗",
+          textContent: "Sandboxed Preview ↗",
         }),
       );
       if (state.inspectApp === "survey") {

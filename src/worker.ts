@@ -498,19 +498,60 @@ cd fabric-ewa && npm install && npm run dev</code></pre>
 </html>`;
 }
 
+function renderPreviewShellPage(origin: string, appId: string, prId: number): string {
+  const safeApp = appId.replace(/[^a-z0-9-]/g, "");
+  const previewSrc = `/demos/${safeApp}/_preview/pr/${prId}/`;
+  const forkHref = `/demos/${safeApp}/_fabric/fork`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sandboxed PR #${prId} · ${safeApp} — fabric-ewa</title>
+  <style>
+    :root { color-scheme: light dark; --bg: light-dark(#f8f7f4, #141416); --surface: light-dark(#ffffff, #1e1e22); --line: light-dark(#dcd9d0, #323238); --text: light-dark(#1b1a17, #f0efec); --muted: light-dark(#5f5a52, #a5a39d); --accent: light-dark(#2457c5, #7aa2f7); --warn: light-dark(#a35200, #f0b44c); }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, -apple-system, sans-serif; }
+    #shell-root { display: flex; flex-direction: column; height: 100%; }
+    .ps-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--line); }
+    .ps-title { display: flex; align-items: center; gap: 8px; margin-right: auto; }
+    .ps-badge { font: 11px/1.2 ui-monospace, monospace; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+    .ps-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    .ps-btn { font: inherit; font-size: 12px; padding: 4px 9px; border-radius: 5px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; text-decoration: none; }
+    .ps-btn:hover { border-color: var(--accent); }
+    .ps-btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .ps-btn-warn { border-color: var(--warn); color: var(--warn); }
+    .ps-status { width: 100%; font-size: 12px; color: var(--muted); }
+    .ps-frame { flex: 1; width: 100%; border: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <div id="shell-root" data-origin="${origin}" data-app="${safeApp}" data-pr="${prId}" data-src="${previewSrc}" data-fork="${forkHref}"></div>
+  <script type="module" src="/preview-shell.js"></script>
+</body>
+</html>`;
+}
+
 function injectFabricIntoHtml(html: string, origin: string, appId: string, prId?: number): string {
   const prefix = fabricPrefix(appId);
   let out = html;
 
   // In PR preview mode, rewrite cross-demo relative links (e.g. ../reading-list/library.js)
-  // so they resolve to the sibling app's live path, and NEVER inject /fabric-embed.js
-  // into untrusted PR HTML running inside an opaque-origin sandbox.
+  // so they resolve to the sibling app's live path, inject /preview-bridge.js before app
+  // scripts for host-brokered shadow storage, and NEVER inject /fabric-embed.js.
   if (prId !== undefined) {
     out = out.replace(/(href|src)=["']\.\.\/([^"']+)["']/gi, '$1="/demos/$2"');
     if (/<html\b/i.test(out)) {
       out = out.replace(/<html\b/i, `<html data-fabric-pr="${prId}"`);
     }
-    const notice = `<div style="font:12px/1.4 system-ui,sans-serif;padding:6px 10px;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b">Sandboxed PR #${prId} preview — opaque origin (no cookies, storage, or external network).</div>`;
+    const bridgeTag = `<script src="/preview-bridge.js"></script>\n`;
+    if (/<head\b[^>]*>/i.test(out)) {
+      out = out.replace(/<head\b[^>]*>/i, (openTag) => `${openTag}\n${bridgeTag}`);
+    } else {
+      out = `${bridgeTag}${out}`;
+    }
+    const notice = `<div style="font:12px/1.4 system-ui,sans-serif;padding:5px 10px;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b">Sandboxed PR #${prId} preview — opaque origin with host-brokered shadow storage (no cookies, live storage, or external network).</div>`;
     if (/<body\b[^>]*>/i.test(out)) {
       out = out.replace(/<body\b[^>]*>/i, (openTag) => `${openTag}${notice}`);
     }
@@ -954,7 +995,8 @@ async function handleFabricRoute(
               trialUrl: `${origin}${prefix}/pull-requests/${res.id}/trial`,
               ...(appId !== "workbench"
                 ? {
-                    previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
+                    previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/shell`,
+                    rawPreviewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
                     ...(appId === "survey" ? { serverPreviewUrl: `${origin}/demos/survey/_preview/pr/${res.id}/answer?survey=demo` } : {}),
                   }
                 : {}),
@@ -1166,6 +1208,32 @@ export default {
         innerReq,
         senderPrefix(request),
       );
+    }
+
+    // 7b2. Trusted host preview shell with Pattern 1 shadow storage over MessageChannel
+    const previewShellMatch = pathname.match(/^\/demos\/([a-z0-9-]+)\/_preview\/pr\/(\d+)\/shell$/);
+    if (previewShellMatch && (method === "GET" || method === "HEAD")) {
+      const appId = previewShellMatch[1];
+      const prId = Number(previewShellMatch[2]);
+      if (!isValidAppId(appId) || appId === "workbench") {
+        return jsonRes({ error: `Unknown demo app: ${appId}` }, 404);
+      }
+      const loaded = await boot.getPullRequestFiles(appId, prId);
+      if (!loaded.ok || !loaded.files) {
+        return jsonRes({ error: loaded.error ?? "PR preview unavailable." }, loaded.status);
+      }
+      const html = renderPreviewShellPage(url.origin, appId, prId);
+      return new Response(method === "HEAD" ? null : html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "X-Fabric-Preview-PR": String(prId),
+          "X-Robots-Tag": "noindex, nofollow",
+          "Cache-Control": "no-store",
+          "Content-Security-Policy": WORKBENCH_CSP,
+          ...BASE_HEADERS,
+        },
+      });
     }
 
     // 7c. Live PR previews for any Fabric-hosted EWA demo (/demos/<app>/_preview/pr/<id>/...)

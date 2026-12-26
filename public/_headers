@@ -39,6 +39,13 @@
 /fabric-embed.js
   Cache-Control: no-cache
 
+/preview-shell.js
+  Cache-Control: no-cache
+
+/preview-bridge.js
+  Cache-Control: no-cache
+  Access-Control-Allow-Origin: *
+
 /styles.css
   Cache-Control: no-cache
   Access-Control-Allow-Origin: *

@@ -79,8 +79,15 @@ test("sha256Hex returns standard digest", async () => {
   assert.equal(await sha256Hex("hello"), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
 });
 
-test("public/ewa-host.js, public/fabric-embed.js, public/ui-state.js, and public/passkey-auth.js contain zero unsafe HTML injection sinks", () => {
-  for (const rel of ["public/ewa-host.js", "public/fabric-embed.js", "public/ui-state.js", "public/passkey-auth.js"]) {
+test("public client scripts contain zero unsafe HTML injection sinks", () => {
+  for (const rel of [
+    "public/ewa-host.js",
+    "public/fabric-embed.js",
+    "public/ui-state.js",
+    "public/passkey-auth.js",
+    "public/preview-shell.js",
+    "public/preview-bridge.js",
+  ]) {
     const src = fs.readFileSync(path.join(root, rel), "utf8");
     assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `Unsafe sink in ${rel}`);
   }
@@ -332,4 +339,30 @@ test("Option C + A & B: opaque-origin PR preview sandbox, owner-only server prev
   assert.match(workerSrc, /https:\/\/deploy\.workers\.cloudflare\.com\/\?url=https:\/\/github\.com\/PaulKinlan\/fabric-ewa/);
   assert.match(workerSrc, /if \(subPath === "\/fork\.mjs" && method === "GET"\)/);
   assert.match(workerSrc, /renderForkMarkdown/);
+});
+
+test("Pattern 1: host-brokered shadow storage shell, bridge, and sanitizeDraftPath", async () => {
+  const { sanitizeDraftPath } = await import("../public/preview-shell.js");
+  assert.equal(sanitizeDraftPath("notes/todo.json"), "notes/todo.json");
+  assert.equal(sanitizeDraftPath("../escape.js"), null);
+  assert.equal(sanitizeDraftPath("/abs.js"), null);
+  assert.equal(sanitizeDraftPath("a\\b.js"), null);
+  assert.equal(sanitizeDraftPath("fabric-pr-drafts/other/x.json"), null);
+
+  const shellSrc = fs.readFileSync(path.join(root, "public/preview-shell.js"), "utf8");
+  const bridgeSrc = fs.readFileSync(path.join(root, "public/preview-bridge.js"), "utf8");
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+
+  assert.match(shellSrc, /ev\.source !== iframe\.contentWindow/);
+  assert.match(shellSrc, /MAX_FILE_BYTES = 512 \* 1024/);
+  assert.match(shellSrc, /MAX_DRAFT_BYTES = 4 \* 1024 \* 1024/);
+  assert.match(shellSrc, /Copy live work into draft/);
+  assert.match(shellSrc, /Export draft JSON/);
+  assert.match(shellSrc, /Promote draft to live/);
+  assert.match(shellSrc, /Discard draft/);
+  assert.match(bridgeSrc, /window\.fabricPreviewStorage = storageApi;/);
+  assert.match(bridgeSrc, /fabric:preview-port/);
+  assert.match(bridgeSrc, /SecurityError/);
+  assert.match(workerSrc, /renderPreviewShellPage/);
+  assert.match(workerSrc, /<script src="\/preview-bridge\.js"><\/script>/);
 });
