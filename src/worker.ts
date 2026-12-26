@@ -9,6 +9,8 @@ import {
   parseCookie,
   SESSION_COOKIE_NAME,
   verifyOwnerSessionCookieValue,
+  createPreviewToken,
+  verifyPreviewToken,
 } from "./auth.ts";
 import { Boot, type BootEnv, isValidAppId, type PublicUser, type PullRequestAction } from "./boot.ts";
 import { resolveRpConfig } from "./passkeys.ts";
@@ -280,7 +282,7 @@ function buildHelp(origin: string, appId: string, version: number): string {
     "",
     `To propose a change (no account required), POST prose or JSON to ${origin}${prefix}/pull-requests:`,
     `{"note": "Describe change", "base": ${version}, "changes": [{"path": "...", "old": "...", "new": "..."}]}`,
-    `Client PR previews (${origin}${appId === "workbench" ? "/demos/beats" : `/demos/${appId}`}/_preview/pr/<id>/) run in an opaque-origin sandbox (no cookies/storage/external network). Server Dynamic Worker PR previews and trials require owner sign-in; fork to your own Cloudflare account to run modified server code.`,
+    `Client PR previews (${origin}${appId === "workbench" ? "/demos/beats" : `/demos/${appId}`}/_preview/pr/<id>/) can be opened only by the site owner, and run in an opaque-origin sandbox (no cookies/storage/external network). Server Dynamic Worker PR previews and trials also require owner sign-in; fork to your own Cloudflare account to run modified server code.`,
     "",
     `Interactive browser editor for this app: ${origin}/?inspect=${appId}`,
     `To ask a question (no account required), POST plain text to ${origin}${prefix}/inbox.`,
@@ -312,7 +314,7 @@ function renderForkMarkdown(origin: string, appId: string, version: number): str
     `- Fork script: ${origin}${prefix}/fork.mjs`,
     "",
     "## Security boundaries on this host",
-    "- Client PR previews run in an opaque-origin CSP sandbox (no cookies, passkey sessions, localStorage/IndexedDB/OPFS, or external network egress).",
+    "- Only the site owner can open client PR previews. They run in an opaque-origin CSP sandbox (no cookies, passkey sessions, localStorage/IndexedDB/OPFS, or external network egress).",
     "- Server-side Dynamic Worker PR previews and trials require owner sign-in and never clone live facet data.",
     "",
   ].join("\n");
@@ -451,7 +453,7 @@ function renderForkPage(origin: string, appId: string, version: number): string 
   <main class="shell">
     <p><a href="${appId === "workbench" ? "/" : `/demos/${appId}/`}">← Back to ${appId}</a></p>
     <h1>Fork "${appId}" (v${version})</h1>
-    <p class="subtitle">Run an isolated copy inside your own Cloudflare account. Untrusted PR previews on this host stay sandboxed (opaque origin, no cookies/storage/external network), and server-side Dynamic Worker previews require owner sign-in.</p>
+    <p class="subtitle">Run an isolated copy inside your own Cloudflare account. Only the site owner can open PR previews on this host. They stay sandboxed (opaque origin, no cookies/storage/external network), and server-side Dynamic Worker previews also require owner sign-in.</p>
     <section class="panel">
       <h2>Option A — 1-click Deploy to Cloudflare</h2>
       <p>Forks <code>PaulKinlan/fabric-ewa</code> into your own GitHub and Cloudflare account with its own Durable Object, Worker Loader, and bindings.</p>
@@ -485,9 +487,49 @@ cd fabric-ewa && npm install && npm run dev</code></pre>
 </html>`;
 }
 
-function renderPreviewShellPage(origin: string, appId: string, prId: number): string {
+const PREVIEW_OWNER_ONLY = "Only the site owner can open the preview of a pull request.";
+
+// Browsers get a page, because the owner can land here signed in: the session cookie is not sent
+// when a link on another site is followed.
+function previewOwnerOnlyResponse(request: Request, origin: string, appId: string, prId: number): Response {
+  const inspectUrl = `${origin}/?inspect=${appId}&tab=prs&pr=${prId}`;
+  const forkUrl = `${origin}/demos/${appId}/_fabric/fork`;
+  if (!/\btext\/html\b/i.test(request.headers.get("accept") ?? "")) {
+    return jsonRes({ error: PREVIEW_OWNER_ONLY, pullRequest: inspectUrl, forkUrl }, 403);
+  }
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Preview is owner-only</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <h1>This preview is owner-only</h1>
+    <p>Pull request #${prId} contains code that has not been reviewed, so only the site owner can run it here.</p>
+    <p><a href="${inspectUrl.replace(/&/g, "&amp;")}">Read the change</a>, or <a href="${forkUrl}">run your own copy</a> to try it.</p>
+    <p>If you are the owner, sign in, then open the preview from the pull request.</p>
+  </main>
+</body>
+</html>`;
+  return new Response(request.method === "HEAD" ? null : html, {
+    status: 403,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "X-Robots-Tag": "noindex, nofollow",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": WORKBENCH_CSP,
+      ...BASE_HEADERS,
+    },
+  });
+}
+
+function renderPreviewShellPage(origin: string, appId: string, prId: number, token: string): string {
   const safeApp = appId.replace(/[^a-z0-9-]/g, "");
-  const previewSrc = `/demos/${safeApp}/_preview/pr/${prId}/`;
+  const previewSrc = `/demos/${safeApp}/_preview/pr/${prId}/t/${token}/`;
   const forkHref = `/demos/${safeApp}/_fabric/fork`;
   return `<!doctype html>
 <html lang="en">
@@ -988,10 +1030,10 @@ async function handleFabricRoute(
         ...(res.kind === "patch"
           ? {
               trialUrl: `${origin}${prefix}/pull-requests/${res.id}/trial`,
-              ...(appId !== "workbench"
+              ...(appId !== "workbench" && !auth.ok ? { previewNote: PREVIEW_OWNER_ONLY } : {}),
+              ...(appId !== "workbench" && auth.ok
                 ? {
                     previewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/shell`,
-                    rawPreviewUrl: `${origin}/demos/${appId}/_preview/pr/${res.id}/`,
                     ...(appId === "survey" ? { serverPreviewUrl: `${origin}/demos/survey/_preview/pr/${res.id}/answer?survey=demo` } : {}),
                   }
                 : {}),
@@ -1232,7 +1274,7 @@ export default {
       return secureServerPreviewResponse(previewRes, url.origin, pathname, prId);
     }
 
-    // 7b2. Trusted host preview shell with Pattern 1 shadow storage over MessageChannel
+    // 7b2. Owner-only trusted host preview shell with Pattern 1 shadow storage over MessageChannel
     const previewShellMatch = pathname.match(/^\/demos\/([a-z0-9-]+)\/_preview\/pr\/(\d+)\/shell$/);
     if (previewShellMatch && (method === "GET" || method === "HEAD")) {
       const appId = previewShellMatch[1];
@@ -1240,11 +1282,14 @@ export default {
       if (!isValidAppId(appId) || appId === "workbench") {
         return jsonRes({ error: `Unknown demo app: ${appId}` }, 404);
       }
+      const owner = await resolveAuthContext(request, env, boot);
+      if (!owner.ok) return previewOwnerOnlyResponse(request, url.origin, appId, prId);
       const loaded = await boot.getPullRequestFiles(appId, prId);
       if (!loaded.ok || !loaded.files) {
         return jsonRes({ error: loaded.error ?? "PR preview unavailable." }, loaded.status);
       }
-      const html = renderPreviewShellPage(url.origin, appId, prId);
+      const token = await createPreviewToken(await boot.getPreviewSecret(), appId, prId);
+      const html = renderPreviewShellPage(url.origin, appId, prId, token);
       return new Response(method === "HEAD" ? null : html, {
         status: 200,
         headers: {
@@ -1258,18 +1303,23 @@ export default {
       });
     }
 
-    // 7c. Live PR previews for any Fabric-hosted EWA demo (/demos/<app>/_preview/pr/<id>/...)
+    // 7c. Live PR previews for any Fabric-hosted EWA demo, framed by the owner's preview shell
+    // (/demos/<app>/_preview/pr/<id>/t/<token>/...)
     const previewMatch = pathname.match(/^\/demos\/([a-z0-9-]+)\/_preview\/pr\/(\d+)(?:\/(.*))?$/);
     if (previewMatch && (method === "GET" || method === "HEAD")) {
       const appId = previewMatch[1];
       const prId = Number(previewMatch[2]);
-      const rawSub = previewMatch[3] ?? "";
+      const tokenMatch = /^t\/([^/]+)\/(.*)$/.exec(previewMatch[3] ?? "");
       if (!isValidAppId(appId) || appId === "workbench") {
         return jsonRes({ error: `Unknown demo app: ${appId}` }, 404);
       }
-      if (!pathname.endsWith("/") && rawSub === "") {
-        return Response.redirect(`${url.origin}${pathname}/${url.search}`, 302);
-      }
+      // The preview's own code can read its token, so a leaked link must not open as a page.
+      const allowed =
+        tokenMatch !== null &&
+        request.headers.get("sec-fetch-dest") !== "document" &&
+        (await verifyPreviewToken(await boot.getPreviewSecret(), tokenMatch[1], appId, prId));
+      if (!allowed) return previewOwnerOnlyResponse(request, url.origin, appId, prId);
+      const rawSub = tokenMatch[2];
       const loaded = await boot.getPullRequestFiles(appId, prId);
       if (!loaded.ok || !loaded.files) {
         return jsonRes({ error: loaded.error ?? "PR preview unavailable." }, loaded.status);

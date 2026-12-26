@@ -45,7 +45,8 @@ Both `loadWorkbenchAppClass()` and `loadEwaServerPluginClass()` in [src/boot.ts]
 
 Serving unmerged client-side PR HTML/JS on your main origin lets malicious code access session cookies, `localStorage`/OPFS, or run crypto miners against visitors. To close that boundary without forcing users to lose their current work across reloads:
 
-- **Opaque-origin preview iframe (`/demos/<app>/_preview/pr/<id>/`):** Every file in the pull request, not only `app.html`, is served with `Content-Security-Policy: sandbox allow-scripts allow-forms; ...; form-action 'none'`, `Referrer-Policy: no-referrer`, and origin-locked `connect-src`. It runs in an opaque origin (`null`) with zero access to cookies, passkey sessions, live storage, or external hosts. Cross-demo `../` paths are rewritten to live sibling paths, `/preview-bridge.js` is injected synchronously into `<head>`, and `/fabric-embed.js` is omitted in preview mode.
+- **Owner only:** Only the site owner can open a preview. The shell checks the owner session, then puts a token that lasts one hour in the iframe's path, because an opaque origin sends no cookies. The token opens one pull request's preview, and only inside a frame. Everyone else can read the change or fork the site.
+- **Opaque-origin preview iframe (`/demos/<app>/_preview/pr/<id>/t/<token>/`):** Every file in the pull request, not only `app.html`, is served with `Content-Security-Policy: sandbox allow-scripts allow-forms; ...; form-action 'none'`, `Referrer-Policy: no-referrer`, and origin-locked `connect-src`. It runs in an opaque origin (`null`) with zero access to cookies, passkey sessions, live storage, or external hosts. Cross-demo `../` paths are rewritten to live sibling paths, `/preview-bridge.js` is injected synchronously into `<head>`, and `/fabric-embed.js` is omitted in preview mode.
 - **Trusted host preview shell (`/demos/<app>/_preview/pr/<id>/shell`):** Runs on the main origin under `WORKBENCH_CSP` ([public/preview-shell.js](public/preview-shell.js)) and frames the sandboxed PR. It owns a dedicated OPFS shadow directory (`fabric-pr-drafts/<appId>-pr-<prId>/`) and brokers scoped `fs.*` and `kv.*` RPCs over a transferred `MessageChannel` (`ev.source === iframe.contentWindow`, strict `sanitizeDraftPath()`, `512 KB`/file, `4 MB`/draft).
 - **Opaque-origin compatibility shims ([public/preview-bridge.js](public/preview-bridge.js)):** Exposes `window.fabricPreviewStorage`, shims `navigator.locks.request` when blocked by `SecurityError` so EWA's `host.js` boots cleanly, and provides a shadow-KV-backed fallback if `window.localStorage` throws `SecurityError`.
 - **Human-only powerbox controls (outside the iframe):**
@@ -78,8 +79,8 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/app/plugins/:name` | `GET` | Public | Serves versioned `client/plugins/<name>` as `text/javascript` |
 | `/api/items` & `/api/items/:id` | `GET/POST/PATCH/DELETE` | Public | Proxied into the live workbench Dynamic Worker SQLite facet. Changes are rate limited |
 | `/demos/survey/answer` | `GET/POST` | Public | Live `runs: "server"` plugin (`collect.js`) executing inside a Dynamic Worker facet |
-| `/demos/<app>/_preview/pr/<id>/shell` | `GET` | Public | Trusted host preview shell with Pattern 1 OPFS shadow storage and powerbox controls |
-| `/demos/<app>/_preview/pr/<id>/` | `GET` | Public | Opaque-origin sandboxed PR preview (`sandbox allow-scripts allow-forms`, no `allow-same-origin`) |
+| `/demos/<app>/_preview/pr/<id>/shell` | `GET` | Owner | Trusted host preview shell with Pattern 1 OPFS shadow storage and powerbox controls |
+| `/demos/<app>/_preview/pr/<id>/t/<token>/` | `GET` | Owner (token from the shell) | Opaque-origin sandboxed PR preview (`sandbox allow-scripts allow-forms`, no `allow-same-origin`) |
 | `/demos/survey/_preview/pr/<id>/answer` | `GET/POST` | Owner | Runs patched `collect.js` inside a fresh ephemeral Dynamic Worker facet (`403` + `forkUrl` if unauthenticated) |
 | `/_fabric` | `GET` | Public | Negotiated manifest (`text/plain` or `Accept: application/json`) |
 | `/_fabric/versions` | `GET` | Public | Version history metadata |
