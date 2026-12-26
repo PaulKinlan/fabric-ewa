@@ -23,6 +23,7 @@ import { buildUiUrl, parseUiState } from "../public/ui-state.js";
 import { generateInboxReply } from "../src/inbox-agent.ts";
 import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
+import { previewFileHeaders, secureServerPreviewResponse, serverPreviewRequestHeaders } from "../src/preview-headers.ts";
 import { wrapEwaServerPlugin } from "../src/ewa-server-plugin.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES } from "../src/seed.ts";
 
@@ -307,11 +308,10 @@ test("Option C + A & B: opaque-origin PR preview sandbox, owner-only server prev
   const headersSrc = fs.readFileSync(new URL("../public/_headers", import.meta.url), "utf8");
 
   // Opaque-origin sandbox CSP without allow-same-origin
-  assert.match(workerSrc, /"sandbox allow-scripts allow-forms"/);
-  assert.doesNotMatch(workerSrc, /sandbox allow-scripts allow-forms allow-same-origin/);
-  assert.match(workerSrc, /"form-action 'none'"/);
-  assert.match(workerSrc, /headers\["Content-Security-Policy"\] = buildPreviewCsp\(url\.origin\);/);
-  assert.match(workerSrc, /headers\["Referrer-Policy"\] = "no-referrer";/);
+  const previewHeaders = previewFileHeaders("https://lab.example");
+  assert.match(previewHeaders["Content-Security-Policy"], /^sandbox allow-scripts allow-forms;/);
+  assert.match(previewHeaders["Content-Security-Policy"], /form-action 'none'/);
+  assert.equal(previewHeaders["Referrer-Policy"], "no-referrer");
 
   // Public CORS on read-only static libs so opaque-origin previews can import modules
   for (const prefix of ["/assets/*", "/elements/*", "/platform/*", "/std/*", "/vendor/*", "/styles.css"]) {
@@ -365,4 +365,44 @@ test("Pattern 1: host-brokered shadow storage shell, bridge, and sanitizeDraftPa
   assert.match(bridgeSrc, /SecurityError/);
   assert.match(workerSrc, /renderPreviewShellPage/);
   assert.match(workerSrc, /<script src="\/preview-bridge\.js"><\/script>/);
+});
+
+test("security: every static PR preview file gets the opaque-origin sandbox", () => {
+  const csp = previewFileHeaders("https://lab.example")["Content-Security-Policy"];
+  assert.match(csp, /^sandbox allow-scripts allow-forms;/);
+  assert.doesNotMatch(csp, /allow-same-origin/);
+
+  // The headers must be spread for every file, outside the app.html-only branch.
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+  const route = workerSrc.slice(workerSrc.indexOf("// 7c."), workerSrc.indexOf("// 8. Live versioned"));
+  const spread = route.indexOf("...previewFileHeaders(url.origin)");
+  assert.ok(spread > 0 && spread < route.indexOf("if (isAppHtml)"));
+});
+
+test("security: server-plugin previews cannot see owner credentials or choose their own headers", async () => {
+  const forwarded = serverPreviewRequestHeaders(
+    new Headers({ cookie: "session=secret", authorization: "Bearer secret", "content-type": "application/json" }),
+  );
+  assert.deepEqual([...forwarded], [["content-type", "application/json"]]);
+
+  const res = secureServerPreviewResponse(
+    new Response("<script>1</script>", {
+      headers: {
+        "Content-Type": "text/html",
+        "Content-Security-Policy": "script-src *",
+        "Set-Cookie": "session=forged",
+        "Access-Control-Allow-Origin": "*",
+      },
+    }),
+    "https://lab.example",
+    "/demos/survey/_preview/pr/1/answer",
+    1,
+  );
+  const csp = res.headers.get("content-security-policy");
+  assert.match(csp, /script-src 'none'/);
+  assert.doesNotMatch(csp, /allow-scripts|script-src \*/);
+  assert.match(csp, /form-action https:\/\/lab\.example\/demos\/survey\/_preview\/pr\/1\/answer/);
+  assert.equal(res.headers.get("set-cookie"), null);
+  assert.equal(res.headers.get("access-control-allow-origin"), null);
+  assert.equal(await res.text(), "<script>1</script>");
 });
