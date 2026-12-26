@@ -90,11 +90,12 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric/pull-requests` | `GET/POST` | Public | Queue prose or JSON `{ note, base, changes }` PRs (never executed live) |
 | `/_fabric/pull-requests/:id/trial` | `POST` | Public (static) / Owner (Dynamic Worker) | Static checks for everyone; Dynamic Worker server trials require owner auth |
 | `/_fabric/pull-requests/:id/merge` | `POST` | Owner | Merges PR onto live head after pre-publish checks. Returns `409` if it would overwrite files changed since its base version |
+| `/_fabric/pull-requests/:id/close`, `/reopen`, `/hide`, `/unhide` | `POST` | Owner | Closes a PR so it cannot be merged, or hides it from public lists and turns off its preview. Reversible, nothing is deleted |
 | `/_fabric/inbox` & `/_fabric/inbox/:conversation` | `POST/GET` | Public | Grounded plain-text Q&A thread (Workers AI backed by live files) |
 | `/_fabric/auth/*` | `GET/POST/PUT/DELETE` | Public / Session / Owner | Passkey registration/sign-in, profile, passkey management, and user role administration |
 | `/_fabric/source` | `POST` | Owner | Trial-run and publish a new version immediately |
 | `/_fabric/undo` | `POST` | Owner | Reverses one published version on top of current head, keeping later versions. Returns `409` if a later version changed the same files |
-| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `publish`, `undo`) |
+| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `moderate_pr`, `publish`, `undo`) |
 
 ## Authentication & owner model
 

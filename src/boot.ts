@@ -52,6 +52,9 @@ interface FacetsApi {
   abort?(name: string, reason?: Error): void;
 }
 
+export const PULL_REQUEST_ACTIONS = ["close", "reopen", "hide", "unhide"] as const;
+export type PullRequestAction = (typeof PULL_REQUEST_ACTIONS)[number];
+
 export interface PullRequestRecord {
   id: number;
   appId: string;
@@ -62,6 +65,7 @@ export interface PullRequestRecord {
   changes: unknown[] | null;
   previewDiff: string | null;
   status: string;
+  hidden: boolean;
   lastTrial: unknown | null;
   at: number;
 }
@@ -254,6 +258,11 @@ export class Boot extends DurableObject<BootEnv> {
     }
     try {
       this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN merged_version INTEGER");
+    } catch {
+      // Column already exists on migrated databases.
+    }
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0");
     } catch {
       // Column already exists on migrated databases.
     }
@@ -918,24 +927,30 @@ export class Boot extends DurableObject<BootEnv> {
     return this.trialAndWriteVersion(appId, live.id, reverted.files, `Undo v${targetVersion}`, author);
   }
 
-  async listPullRequests(appId: string): Promise<PullRequestRecord[]> {
+  // Hidden pull requests are listed only when `includeHidden` is set. Callers must check for an
+  // owner first. They come after the others, so a batch of hidden ones cannot push out visible ones.
+  async listPullRequests(appId: string, includeHidden = false): Promise<PullRequestRecord[]> {
     if (!(await this.ensureApp(appId))) return [];
-    const rows = this.sqlExec<{
-      id: number;
-      app_id: string;
-      base: number;
-      kind: "prose" | "patch" | "source";
-      note: string;
-      author: string | null;
-      changes_json: string | null;
-      preview_diff: string | null;
-      status: string;
-      last_trial_json: string | null;
-      at: number;
-    }>(
-      "SELECT id, app_id, base, kind, note, author, changes_json, preview_diff, status, last_trial_json, at FROM pull_requests WHERE app_id = ? ORDER BY id DESC LIMIT 20",
-      appId,
-    );
+    const select = (hidden: 0 | 1) =>
+      this.sqlExec<{
+        id: number;
+        app_id: string;
+        base: number;
+        kind: "prose" | "patch" | "source";
+        note: string;
+        author: string | null;
+        changes_json: string | null;
+        preview_diff: string | null;
+        status: string;
+        hidden: number;
+        last_trial_json: string | null;
+        at: number;
+      }>(
+        "SELECT id, app_id, base, kind, note, author, changes_json, preview_diff, status, hidden, last_trial_json, at FROM pull_requests WHERE app_id = ? AND hidden = ? ORDER BY id DESC LIMIT 20",
+        appId,
+        hidden,
+      );
+    const rows = includeHidden ? [...select(0), ...select(1)] : select(0);
     return rows.map((r) => ({
       id: r.id,
       appId: r.app_id,
@@ -946,9 +961,36 @@ export class Boot extends DurableObject<BootEnv> {
       changes: r.changes_json ? JSON.parse(r.changes_json) : null,
       previewDiff: r.preview_diff,
       status: r.status === "queued" ? "open" : r.status,
+      hidden: r.hidden === 1,
       lastTrial: r.last_trial_json ? JSON.parse(r.last_trial_json) : null,
       at: r.at,
     }));
+  }
+
+  // Owner moderation. Every action can be reversed and no row is deleted. Callers must check for
+  // an owner first.
+  async moderatePullRequest(
+    appId: string,
+    prId: number,
+    action: PullRequestAction,
+  ): Promise<{ ok: boolean; status: number; error?: string; id?: number; prStatus?: string; hidden?: boolean }> {
+    if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
+    const [pr] = this.sqlExec<{ status: string; hidden: number }>(
+      "SELECT status, hidden FROM pull_requests WHERE app_id = ? AND id = ?",
+      appId,
+      prId,
+    );
+    if (!pr) return { ok: false, status: 404, error: `Pull request #${prId} not found in ${appId}.` };
+    let status = pr.status === "queued" ? "open" : pr.status;
+    let hidden = pr.hidden;
+    if (action === "close" || action === "reopen") {
+      if (status === "merged") return { ok: false, status: 409, error: `Pull request #${prId} is already merged. Undo the version instead.` };
+      status = action === "close" ? "closed" : "open";
+    } else {
+      hidden = action === "hide" ? 1 : 0;
+    }
+    this.ctx.storage.sql.exec("UPDATE pull_requests SET status = ?, hidden = ? WHERE app_id = ? AND id = ?", status, hidden, appId, prId);
+    return { ok: true, status: 200, id: prId, prStatus: status, hidden: hidden === 1 };
   }
 
   async createPullRequest(appId: string, input: {
@@ -1033,7 +1075,7 @@ export class Boot extends DurableObject<BootEnv> {
       base: number;
       changes_json: string | null;
     }>(
-      "SELECT base, changes_json FROM pull_requests WHERE app_id = ? AND id = ?",
+      "SELECT base, changes_json FROM pull_requests WHERE app_id = ? AND id = ? AND hidden = 0",
       appId,
       prId,
     );
@@ -1133,14 +1175,16 @@ export class Boot extends DurableObject<BootEnv> {
 
   async mergePullRequest(appId: string, prId: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
-    const rows = this.sqlExec<{ id: number; base: number; note: string; changes_json: string | null; status: string }>(
-      "SELECT id, base, note, changes_json, status FROM pull_requests WHERE app_id = ? AND id = ?",
+    const rows = this.sqlExec<{ id: number; base: number; note: string; changes_json: string | null; status: string; hidden: number }>(
+      "SELECT id, base, note, changes_json, status, hidden FROM pull_requests WHERE app_id = ? AND id = ?",
       appId,
       prId,
     );
     if (rows.length === 0) return { ok: false, status: 404, error: `Pull request #${prId} not found in ${appId}.` };
     const pr = rows[0];
     if (pr.status === "merged") return { ok: false, status: 409, error: `Pull request #${prId} is already merged.` };
+    if (pr.status === "closed") return { ok: false, status: 409, error: `Pull request #${prId} is closed. Reopen it before merging.` };
+    if (pr.hidden) return { ok: false, status: 409, error: `Pull request #${prId} is hidden. Unhide it before merging.` };
     if (!pr.changes_json) return { ok: false, status: 400, error: `Pull request #${prId} is prose-only and has no structured changes to merge.` };
 
     const live = await this.getLiveVersion(appId);
@@ -1168,7 +1212,7 @@ export class Boot extends DurableObject<BootEnv> {
     if (!allowed) return { ok: false, status: 429, error: "Trial rate limit reached." };
 
     const rows = this.sqlExec<{ id: number; base: number; changes_json: string | null }>(
-      "SELECT id, base, changes_json FROM pull_requests WHERE app_id = ? AND id = ?",
+      "SELECT id, base, changes_json FROM pull_requests WHERE app_id = ? AND id = ? AND hidden = 0",
       appId,
       prId,
     );
@@ -1276,7 +1320,7 @@ export class Boot extends DurableObject<BootEnv> {
           protocolVersion: "2025-06-18",
           capabilities: { tools: {} },
           serverInfo: { name: `fabric-ewa:${appId}`, version: "0.2.0" },
-          instructions: `Manage Fabric app "${appId}" with history, read, list_apps, trial_pr, publish, and undo.`,
+          instructions: `Manage Fabric app "${appId}" with history, read, list_apps, trial_pr, merge_pr, moderate_pr, publish, and undo.`,
         },
       });
     }
@@ -1301,6 +1345,15 @@ export class Boot extends DurableObject<BootEnv> {
               name: "merge_pr",
               description: "Merge a queued patch pull request onto the live version after running pre-publish trials. Fails if it would overwrite files changed since its base version.",
               inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
+            },
+            {
+              name: "moderate_pr",
+              description: "Close, reopen, hide or unhide a pull request. Hiding removes it from public lists and turns off its preview. Nothing is deleted.",
+              inputSchema: {
+                type: "object",
+                properties: { id: { type: "integer" }, action: { type: "string", enum: [...PULL_REQUEST_ACTIONS] } },
+                required: ["id", "action"],
+              },
             },
             {
               name: "publish",
@@ -1349,6 +1402,12 @@ export class Boot extends DurableObject<BootEnv> {
       }
       if (name === "merge_pr") {
         const res = await this.mergePullRequest(appId, Number(args.id), author);
+        return textResult(res, !res.ok);
+      }
+      if (name === "moderate_pr") {
+        const action = PULL_REQUEST_ACTIONS.find((a) => a === args.action);
+        if (!action) return textResult(`Unknown action. Use one of: ${PULL_REQUEST_ACTIONS.join(", ")}.`, true);
+        const res = await this.moderatePullRequest(appId, Number(args.id), action);
         return textResult(res, !res.ok);
       }
       if (name === "publish") {

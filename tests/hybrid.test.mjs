@@ -484,3 +484,21 @@ test("security: visitor submissions stay out of the public export, and anonymous
   assert.match(workerSrc, /checkPublicWrite\("items", method, senderPrefix\(request\)\)/);
   assert.match(workerSrc, /checkPublicWrite\("survey", method, senderPrefix\(request\)\)/);
 });
+
+test("moderation: only the owner can close or hide a pull request, and hidden ones are not served", () => {
+  const bootSrc = fs.readFileSync(path.join(root, "src/boot.ts"), "utf8");
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+
+  const route = workerSrc.slice(workerSrc.indexOf("const moderateMatch"), workerSrc.indexOf('if (subPath === "/inbox" && method === "POST")'));
+  assert.ok(route.indexOf("if (!owner.ok)") > 0);
+  assert.ok(route.indexOf("if (!owner.ok)") < route.indexOf("boot.moderatePullRequest("));
+  assert.match(workerSrc, /listPullRequests\(appId, viewer\.ok\)/);
+
+  // Previews and trials read a pull request only when it is not hidden.
+  const body = (name) => bootSrc.slice(bootSrc.indexOf(`  async ${name}(`), bootSrc.indexOf("\n  }\n", bootSrc.indexOf(`  async ${name}(`)));
+  assert.match(body("getPullRequestFiles"), /AND hidden = 0/);
+  assert.match(body("trialPullRequest"), /AND hidden = 0/);
+  assert.match(body("mergePullRequest"), /pr\.status === "closed"/);
+  assert.match(body("mergePullRequest"), /pr\.hidden/);
+  assert.doesNotMatch(bootSrc, /DELETE FROM pull_requests/);
+});
