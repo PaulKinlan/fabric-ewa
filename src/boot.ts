@@ -103,6 +103,16 @@ export interface AppSummary {
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+const LIVE_WORKER_LIMITS = { cpuMs: 50, subRequests: 10 };
+const UNTRUSTED_WORKER_LIMITS = { cpuMs: 25, subRequests: 5 };
+const LIVE_WALL_TIMEOUT_MS = 4_000;
+const UNTRUSTED_WALL_TIMEOUT_MS = 2_500;
+const MAX_CONSECUTIVE_FAULTS = 3;
+
+function isTimeoutError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /timed?\s*out/i.test(msg);
+}
 
 export function isValidAppId(appId: string): boolean {
   return appId === "workbench" || Object.hasOwn(EWA_DEMOS_SEED, appId);
@@ -412,7 +422,11 @@ export class Boot extends DurableObject<BootEnv> {
     return out;
   }
 
-  private loadWorkbenchAppClass(codeKey: string, files: Record<string, string>) {
+  private loadWorkbenchAppClass(
+    codeKey: string,
+    files: Record<string, string>,
+    limits: { cpuMs: number; subRequests: number } = LIVE_WORKER_LIMITS,
+  ) {
     const serverModules: Record<string, string> = {};
     for (const [p, body] of Object.entries(files)) {
       if (p.startsWith("server/") && p.endsWith(".js")) {
@@ -429,11 +443,16 @@ export class Boot extends DurableObject<BootEnv> {
       modules: serverModules,
       env: {},
       globalOutbound: null,
+      limits,
     }));
     return worker.getDurableObjectClass("App");
   }
 
-  private loadEwaServerPluginClass(codeKey: string, pluginSource: string) {
+  private loadEwaServerPluginClass(
+    codeKey: string,
+    pluginSource: string,
+    limits: { cpuMs: number; subRequests: number } = LIVE_WORKER_LIMITS,
+  ) {
     const wrapped = wrapEwaServerPlugin(pluginSource);
     const worker = this.env.LOADER.get(codeKey, () => ({
       compatibilityDate: "2026-12-01",
@@ -442,8 +461,34 @@ export class Boot extends DurableObject<BootEnv> {
       modules: wrapped.modules,
       env: {},
       globalOutbound: null,
+      limits,
     }));
     return worker.getDurableObjectClass("ServerPluginFacet");
+  }
+
+  private async fetchFacetWithTimeout(
+    facetName: string,
+    stub: { fetch(req: Request | string): Promise<Response> },
+    request: Request,
+    timeoutMs: number,
+  ): Promise<Response> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        stub.fetch(request),
+        new Promise<Response>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`Execution timed out after ${timeoutMs}ms.`);
+            try {
+              this.facets.abort?.(facetName, err);
+            } catch {}
+            reject(err);
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   async forwardToLiveApp(request: Request): Promise<Response> {
@@ -452,7 +497,11 @@ export class Boot extends DurableObject<BootEnv> {
     const files = await this.getFileBodies("workbench", live.id);
     if (!files) return Response.json({ error: "Live version missing." }, { status: 500 });
     const serverHash = await sha256Hex(files["server/app.js"] ?? "");
-    const AppClass = this.loadWorkbenchAppClass(`fabric-ewa:wb:v${live.id}:${serverHash.slice(0, 16)}`, files);
+    const AppClass = this.loadWorkbenchAppClass(
+      `fabric-ewa:wb:v${live.id}:${serverHash.slice(0, 16)}`,
+      files,
+      LIVE_WORKER_LIMITS,
+    );
     const stableFacet = "app-live";
     const key = this.ctx.storage.kv.get<string>("wb-code-key");
     const nextKey = `v${live.id}:${serverHash.slice(0, 16)}`;
@@ -461,7 +510,16 @@ export class Boot extends DurableObject<BootEnv> {
     }
     this.ctx.storage.kv.put("wb-code-key", nextKey);
     const stub = this.facets.get(stableFacet, () => ({ class: AppClass }));
-    return stub.fetch(request);
+    try {
+      return await this.fetchFacetWithTimeout(stableFacet, stub, request, LIVE_WALL_TIMEOUT_MS);
+    } catch (err) {
+      const timedOut = isTimeoutError(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      return Response.json(
+        { error: timedOut ? "Live app timed out." : `Live app hit a runtime limit: ${detail}` },
+        { status: timedOut ? 504 : 503 },
+      );
+    }
   }
 
   // Option C seam: executes a real EWA `runs: "server"` plugin straight out of
@@ -483,9 +541,22 @@ export class Boot extends DurableObject<BootEnv> {
       this.facets.abort?.(facetName, new Error("Server plugin version updated"));
     }
     this.ctx.storage.kv.put(kvKey, nextKey);
-    const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:srv:${appId}:${nextKey}`, file.body);
+    const PluginClass = this.loadEwaServerPluginClass(
+      `fabric-ewa:srv:${appId}:${nextKey}`,
+      file.body,
+      LIVE_WORKER_LIMITS,
+    );
     const stub = this.facets.get(facetName, () => ({ class: PluginClass }));
-    return stub.fetch(request);
+    try {
+      return await this.fetchFacetWithTimeout(facetName, stub, request, LIVE_WALL_TIMEOUT_MS);
+    } catch (err) {
+      const timedOut = isTimeoutError(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      return Response.json(
+        { error: timedOut ? "Server plugin timed out." : `Server plugin hit a runtime limit: ${detail}` },
+        { status: timedOut ? 504 : 503 },
+      );
+    }
   }
 
   async getPublicData(appId: string, versionArg: number | "live"): Promise<{ appId: string; version: number; app: unknown; policy: string } | null> {
@@ -579,14 +650,23 @@ export class Boot extends DurableObject<BootEnv> {
 
       try {
         const hash = await sha256Hex(candidateFiles["server/app.js"] ?? "");
-        const AppClass = this.loadWorkbenchAppClass(`fabric-ewa:trial:wb:${label}:${hash.slice(0, 16)}`, candidateFiles);
+        const AppClass = this.loadWorkbenchAppClass(
+          `fabric-ewa:trial:wb:${label}:${hash.slice(0, 16)}`,
+          candidateFiles,
+          UNTRUSTED_WORKER_LIMITS,
+        );
         const stub = this.facets.get(trialFacet, () => ({ class: AppClass }));
         for (const chk of [
           { name: "Health check", path: "/_health" },
           { name: "Items API", path: "/api/items" },
           { name: "Public share() export", path: "/_share" },
         ]) {
-          const res = await stub.fetch(new Request(`https://fabric-app${chk.path}`));
+          const res = await this.fetchFacetWithTimeout(
+            trialFacet,
+            stub,
+            new Request(`https://fabric-app${chk.path}`),
+            UNTRUSTED_WALL_TIMEOUT_MS,
+          );
           const text = await res.text();
           let ok = res.status === 200;
           let detail = `${text.length} bytes`;
@@ -664,7 +744,11 @@ export class Boot extends DurableObject<BootEnv> {
 
       try {
         const hash = await sha256Hex(candidateFiles[pluginPath]);
-        const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:trial:${appId}:${label}:${hash.slice(0, 16)}`, candidateFiles[pluginPath]);
+        const PluginClass = this.loadEwaServerPluginClass(
+          `fabric-ewa:trial:${appId}:${label}:${hash.slice(0, 16)}`,
+          candidateFiles[pluginPath],
+          UNTRUSTED_WORKER_LIMITS,
+        );
         const stub = this.facets.get(trialFacet, () => ({ class: PluginClass }));
 
         const routeChecks = [
@@ -673,7 +757,12 @@ export class Boot extends DurableObject<BootEnv> {
           ...(appId === "survey" ? [{ name: "Public route GET /answer?survey=demo", path: "/answer?survey=demo" }] : []),
         ];
         for (const chk of routeChecks) {
-          const res = await stub.fetch(new Request(`https://fabric-app${chk.path}`));
+          const res = await this.fetchFacetWithTimeout(
+            trialFacet,
+            stub,
+            new Request(`https://fabric-app${chk.path}`),
+            UNTRUSTED_WALL_TIMEOUT_MS,
+          );
           const text = await res.text();
           probes.push({
             name: chk.name,
@@ -886,7 +975,21 @@ export class Boot extends DurableObject<BootEnv> {
     return { ok: true, status: 200, files };
   }
 
-  async forwardToPrPreviewServerPlugin(appId: string, prId: number, pluginPath: string, request: Request): Promise<Response> {
+  async forwardToPrPreviewServerPlugin(
+    appId: string,
+    prId: number,
+    pluginPath: string,
+    request: Request,
+    senderKey = "unknown",
+  ): Promise<Response> {
+    const allowed = await this.checkRateLimit("preview-srv", senderKey, 30, HOUR_MS, 250);
+    if (!allowed) {
+      return Response.json(
+        { error: "Too many PR preview requests. Try again later." },
+        { status: 429 },
+      );
+    }
+
     const loaded = await this.getPullRequestFiles(appId, prId);
     if (!loaded.ok || !loaded.files) {
       return Response.json({ error: loaded.error ?? "PR not found." }, { status: loaded.status });
@@ -894,6 +997,17 @@ export class Boot extends DurableObject<BootEnv> {
     const pluginSource = loaded.files[pluginPath];
     if (!pluginSource) {
       return Response.json({ error: `Server plugin ${pluginPath} not found in PR #${prId}.` }, { status: 404 });
+    }
+
+    const hash = await sha256Hex(pluginSource);
+    const codeKey = `fabric-ewa:preview:${appId}:pr${prId}:${hash.slice(0, 16)}`;
+    const faultKey = `faults:${codeKey}`;
+    const faults = this.ctx.storage.kv.get<number>(faultKey) ?? 0;
+    if (faults >= MAX_CONSECUTIVE_FAULTS) {
+      return Response.json(
+        { error: "PR preview disabled after repeated CPU/timeout faults." },
+        { status: 422 },
+      );
     }
 
     const liveFacet = `ewa-srv-${appId}`;
@@ -908,18 +1022,42 @@ export class Boot extends DurableObject<BootEnv> {
     }
 
     try {
-      const hash = await sha256Hex(pluginSource);
-      const PluginClass = this.loadEwaServerPluginClass(`fabric-ewa:preview:${appId}:pr${prId}:${hash.slice(0, 16)}`, pluginSource);
+      const PluginClass = this.loadEwaServerPluginClass(
+        codeKey,
+        pluginSource,
+        UNTRUSTED_WORKER_LIMITS,
+      );
       const stub = this.facets.get(previewFacet, () => ({ class: PluginClass }));
-      const res = await stub.fetch(request);
+      const res = await this.fetchFacetWithTimeout(
+        previewFacet,
+        stub,
+        request,
+        UNTRUSTED_WALL_TIMEOUT_MS,
+      );
       // Buffer response bytes before deleting the ephemeral preview facet in `finally`
       // so the HTTP stream does not reset mid-response.
       const body = await res.arrayBuffer();
+      this.ctx.storage.kv.delete(faultKey);
       const headers = new Headers(res.headers);
       headers.set("X-Fabric-Preview-PR", String(prId));
       headers.set("X-Robots-Tag", "noindex, nofollow");
       headers.set("Cache-Control", "no-store");
       return new Response(body, { status: res.status, statusText: res.statusText, headers });
+    } catch (err) {
+      this.ctx.storage.kv.put(faultKey, faults + 1);
+      try {
+        this.facets.abort?.(previewFacet, err instanceof Error ? err : new Error(String(err)));
+      } catch {}
+      const timedOut = isTimeoutError(err);
+      const detail = err instanceof Error ? err.message : String(err);
+      return Response.json(
+        {
+          error: timedOut
+            ? "PR preview timed out."
+            : `PR preview hit a resource or runtime limit: ${detail}`,
+        },
+        { status: timedOut ? 504 : 422 },
+      );
     } finally {
       try { this.facets.delete?.(previewFacet); } catch {}
     }

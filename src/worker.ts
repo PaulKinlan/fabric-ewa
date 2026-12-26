@@ -922,7 +922,13 @@ export default {
         headers: request.headers,
         body: method === "POST" ? request.body : undefined,
       });
-      return boot.forwardToPrPreviewServerPlugin("survey", prId, "collect.js", innerReq);
+      return boot.forwardToPrPreviewServerPlugin(
+        "survey",
+        prId,
+        "collect.js",
+        innerReq,
+        senderPrefix(request),
+      );
     }
 
     // 7c. Live PR previews for any Fabric-hosted EWA demo (/demos/<app>/_preview/pr/<id>/...)

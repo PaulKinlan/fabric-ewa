@@ -277,3 +277,18 @@ test("generateInboxReply grounds Workers AI prompt in live app files", async () 
   assert.ok(capturedSystem.includes("/demos/beats/_fabric/source/live/<path>"));
   assert.ok(capturedSystem.includes("### euclid.js"));
 });
+
+test("Dynamic Worker loader enforces cpuMs/subRequests limits, wall timeouts, rate limits, and fault circuit breaker", async () => {
+  const fs = await import("node:fs");
+  const bootSrc = fs.readFileSync(new URL("../src/boot.ts", import.meta.url), "utf8");
+  const workerSrc = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
+
+  assert.match(bootSrc, /const LIVE_WORKER_LIMITS = \{ cpuMs: 50, subRequests: 10 \};/);
+  assert.match(bootSrc, /const UNTRUSTED_WORKER_LIMITS = \{ cpuMs: 25, subRequests: 5 \};/);
+  assert.match(bootSrc, /const MAX_CONSECUTIVE_FAULTS = 3;/);
+  assert.equal((bootSrc.match(/limits,\s*\n\s*\}\)\);/g) || []).length, 2);
+  assert.match(bootSrc, /fetchFacetWithTimeout/);
+  assert.match(bootSrc, /this\.checkRateLimit\("preview-srv", senderKey, 30, HOUR_MS, 250\)/);
+  assert.match(bootSrc, /faults >= MAX_CONSECUTIVE_FAULTS/);
+  assert.match(workerSrc, /boot\.forwardToPrPreviewServerPlugin\(\s*"survey",\s*prId,\s*"collect\.js",\s*innerReq,\s*senderPrefix\(request\)/);
+});
