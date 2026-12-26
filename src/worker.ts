@@ -31,7 +31,7 @@ const BASE_HEADERS: Record<string, string> = {
 };
 
 const WORKBENCH_CSP =
-  "default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
+  "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
 
 // Mirrors ExtensibleWebApps/public/_headers while allowing framing from aifoc.us and localhost.
 const EWA_DEMO_CSP =
