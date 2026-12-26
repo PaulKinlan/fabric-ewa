@@ -39,6 +39,24 @@
       "/_fabric/*"
     ]
   },
+  // Branch builds run `wrangler preview`. Bindings are not inherited, so they are repeated here.
+  // Each preview gets its own empty Durable Object storage. Workers AI is left out, so preview
+  // inboxes use the built-in replies.
+  "previews": {
+    "durable_objects": {
+      "bindings": [
+        {
+          "name": "BOOT",
+          "class_name": "Boot"
+        }
+      ]
+    },
+    "worker_loaders": [
+      {
+        "binding": "LOADER"
+      }
+    ]
+  },
   "observability": {
     "enabled": true
   }
