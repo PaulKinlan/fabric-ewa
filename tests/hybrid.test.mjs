@@ -561,3 +561,19 @@ test("client previews check for the owner before reading the pull request", () =
   assert.ok(files.indexOf("if (!allowed)") > 0);
   assert.ok(files.indexOf("if (!allowed)") < files.indexOf("boot.getPullRequestFiles("));
 });
+
+test("sandboxed previews start workers from blobs without loosening the policy", () => {
+  const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+  const bridge = read("public/preview-bridge.js");
+  assert.match(bridge, /if \(window\.origin === "null"\)/);
+  assert.match(bridge, /if \(!\/\^kernel\(:\|\$\)\/\.test\(options\.name \?\? ""\)\) return;/);
+  assert.match(read("public/preview-worker.js"), /base\.pathname\.startsWith\("\/assets\/runtime-"\)/);
+  const policy = previewFileHeaders("https://example.com")["Content-Security-Policy"];
+  assert.ok(policy.startsWith("sandbox allow-scripts allow-forms;"));
+  assert.ok(policy.includes("connect-src https://example.com;"));
+  // The script is loaded from an opaque origin, so it needs the CORS header, and sync-ewa.mjs
+  // regenerates _headers.
+  const headers = read("public/_headers");
+  assert.match(headers, /\/preview-worker\.js\n  Cache-Control: no-cache\n  Access-Control-Allow-Origin: \*/);
+  assert.ok(read("scripts/sync-ewa.mjs").includes(headers.replaceAll("`", "\\`")));
+});

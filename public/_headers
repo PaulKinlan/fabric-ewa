@@ -51,6 +51,10 @@
   Cache-Control: no-cache
   Access-Control-Allow-Origin: *
 
+/preview-worker.js
+  Cache-Control: no-cache
+  Access-Control-Allow-Origin: *
+
 /styles.css
   Cache-Control: no-cache
   Access-Control-Allow-Origin: *

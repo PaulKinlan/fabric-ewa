@@ -134,6 +134,19 @@ const headersContent = `# Plugin workers: no network unless the plugin has the \
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+/elements/*
+  Access-Control-Allow-Origin: *
+
+/platform/*
+  Access-Control-Allow-Origin: *
+
+/std/*
+  Access-Control-Allow-Origin: *
+
+/vendor/*
+  Access-Control-Allow-Origin: *
 
 /sw.js
   Cache-Control: no-cache
@@ -153,8 +166,20 @@ const headersContent = `# Plugin workers: no network unless the plugin has the \
 /fabric-embed.js
   Cache-Control: no-cache
 
+/preview-shell.js
+  Cache-Control: no-cache
+
+/preview-bridge.js
+  Cache-Control: no-cache
+  Access-Control-Allow-Origin: *
+
+/preview-worker.js
+  Cache-Control: no-cache
+  Access-Control-Allow-Origin: *
+
 /styles.css
   Cache-Control: no-cache
+  Access-Control-Allow-Origin: *
 
 /*
   X-Content-Type-Options: nosniff
