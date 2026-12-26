@@ -516,3 +516,13 @@ test("MCP trial_pr runs server code for the owner, on fresh storage and without 
   const loads = bootSrc.match(/this\.env\.LOADER\.get\(/g).length;
   assert.equal(bootSrc.match(/env: \{\},\s*globalOutbound: null,/g).length, loads);
 });
+
+test("workbench panels come before the plugin slots, so they open next to their buttons", () => {
+  const html = fs.readFileSync(path.join(root, "public/index.html"), "utf8");
+  for (const name of ["customize", "fabric", "account"]) {
+    const button = html.indexOf(`id="open-${name}-btn"`);
+    const drawer = html.indexOf(`<section id="${name}-drawer"`);
+    assert.ok(button > 0 && button < drawer);
+    assert.ok(drawer < html.indexOf('id="slot-header-extra"'));
+  }
+});
