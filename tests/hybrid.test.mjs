@@ -526,3 +526,12 @@ test("workbench panels come before the plugin slots, so they open next to their 
     assert.ok(drawer < html.indexOf('id="slot-header-extra"'));
   }
 });
+
+test("inbox: only the owner can list conversations across apps", () => {
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+  const start = workerSrc.indexOf('subPath === "/inbox" && method === "GET"');
+  const route = workerSrc.slice(start, workerSrc.indexOf('if (subPath === "/inbox" && method === "POST")'));
+  assert.ok(start > 0);
+  assert.ok(route.indexOf("if (!owner.ok)") > 0);
+  assert.ok(route.indexOf("if (!owner.ok)") < route.indexOf("boot.listInboxThreads("));
+});

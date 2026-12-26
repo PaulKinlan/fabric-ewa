@@ -378,11 +378,13 @@ textarea {
 .row-form {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-bottom: 8px;
 }
 
-.row-form input {
+/* Direct children only. Inside a column label, this flex basis would set the input's height. */
+.row-form > input {
   flex: 1 1 220px;
   min-width: 0;
 }
@@ -467,6 +469,10 @@ textarea {
   font-weight: 600;
 }
 
+.auth-card input {
+  font-weight: 400;
+}
+
 .field-col {
   display: flex;
   flex-direction: column;
@@ -514,6 +520,16 @@ pre {
   white-space: pre-wrap;
   font-size: 13px;
   background: var(--bg);
+}
+
+.msg,
+.msg-preview {
+  overflow-wrap: anywhere;
+}
+
+.msg-preview {
+  margin: 6px 0;
+  font-size: 13px;
 }
 
 .file-col {
@@ -598,5 +614,10 @@ pre {
   .workspace-grid,
   .split {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  #fabric-drawer .drawer-head {
+    flex-direction: column;
+    align-items: stretch;
   }
 }

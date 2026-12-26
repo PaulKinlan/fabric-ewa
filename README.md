@@ -91,6 +91,8 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric/pull-requests/:id/trial` | `POST` | Public (static) / Owner (Dynamic Worker) | Static checks for everyone; Dynamic Worker server trials require owner auth |
 | `/_fabric/pull-requests/:id/merge` | `POST` | Owner | Merges PR onto live head after pre-publish checks. Returns `409` if it would overwrite files changed since its base version |
 | `/_fabric/pull-requests/:id/close`, `/reopen`, `/hide`, `/unhide` | `POST` | Owner | Closes a PR so it cannot be merged, or hides it from public lists and turns off its preview. Reversible, nothing is deleted |
+| `/_fabric/open-pull-requests` | `GET` | Public | Open pull requests across every app, without their contents |
+| `/_fabric/inbox` | `GET` | Owner | Lists inbox conversations across every app |
 | `/_fabric/inbox` & `/_fabric/inbox/:conversation` | `POST/GET` | Public | Grounded plain-text Q&A thread (Workers AI backed by live files) |
 | `/_fabric/auth/*` | `GET/POST/PUT/DELETE` | Public / Session / Owner | Passkey registration/sign-in, profile, passkey management, and user role administration |
 | `/_fabric/source` | `POST` | Owner | Trial-run and publish a new version immediately |

@@ -1035,6 +1035,16 @@ async function handleFabricRoute(
     return jsonRes(res, res.status);
   }
 
+  if (appId === "workbench" && subPath === "/open-pull-requests" && method === "GET") {
+    return jsonRes({ pullRequests: await boot.listOpenPullRequests() });
+  }
+
+  if (appId === "workbench" && subPath === "/inbox" && method === "GET") {
+    const owner = await resolveAuthContext(request, env, boot);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to list inbox conversations." }, 403);
+    return jsonRes({ conversations: await boot.listInboxThreads() });
+  }
+
   if (subPath === "/inbox" && method === "POST") {
     const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
     if (raw === null) return jsonRes({ error: "Question exceeds 20 KB." }, 413);
