@@ -620,7 +620,14 @@ export class Boot extends DurableObject<BootEnv> {
     return { version: live.id, plugins, samples: SAMPLE_USER_PLUGINS };
   }
 
-  async trialFiles(appId: string, candidateFiles: Record<string, string>, label: string): Promise<TrialReport> {
+  async trialFiles(
+    appId: string,
+    candidateFiles: Record<string, string>,
+    label: string,
+    options: { allowServerExecution?: boolean; cloneLive?: boolean } = {},
+  ): Promise<TrialReport> {
+    const allowServerExecution = options.allowServerExecution ?? true;
+    const cloneLive = options.cloneLive ?? true;
     await this.ensureApp(appId);
     const probes: ProbeCheck[] = [];
     const pluginAudit: PluginAuditEntry[] = [];
@@ -636,16 +643,28 @@ export class Boot extends DurableObject<BootEnv> {
 
     // 2. Workbench dynamic worker facet trial
     if (appId === "workbench") {
+      if (!allowServerExecution) {
+        probes.push({
+          name: "Server Dynamic Worker trial",
+          path: "server/app.js",
+          status: "OWNER_REQUIRED",
+          ok: false,
+          detail: "Owner sign-in required to execute server code on this host. Fork to your own Cloudflare account via /_fabric/fork to run modified server code.",
+        });
+        return { ok: false, appId, clonedFacet: false, facetMode: "static-only", probes, pluginAudit };
+      }
       const trialFacet = `trial-wb-${label}-${crypto.randomUUID().slice(0, 8)}`;
       let clonedFacet = false;
-      try {
-        await this.forwardToLiveApp(new Request("https://fabric-app/_health"));
-        if (typeof this.facets.clone === "function") {
-          this.facets.clone("app-live", trialFacet);
-          clonedFacet = true;
+      if (cloneLive) {
+        try {
+          await this.forwardToLiveApp(new Request("https://fabric-app/_health"));
+          if (typeof this.facets.clone === "function") {
+            this.facets.clone("app-live", trialFacet);
+            clonedFacet = true;
+          }
+        } catch {
+          clonedFacet = false;
         }
-      } catch {
-        clonedFacet = false;
       }
 
       try {
@@ -729,17 +748,29 @@ export class Boot extends DurableObject<BootEnv> {
     const serverPlugins = findServerPlugins(candidateFiles);
     if (serverPlugins.length > 0) {
       const pluginPath = serverPlugins[0];
+      if (!allowServerExecution) {
+        probes.push({
+          name: "Server Dynamic Worker trial",
+          path: pluginPath,
+          status: "OWNER_REQUIRED",
+          ok: false,
+          detail: "Owner sign-in required to execute server code on this host. Fork to your own Cloudflare account via /_fabric/fork to run modified server code.",
+        });
+        return { ok: false, appId, clonedFacet: false, facetMode: "static-only", probes, pluginAudit };
+      }
       const liveFacet = `ewa-srv-${appId}`;
       const trialFacet = `trial-srv-${appId}-${label}-${crypto.randomUUID().slice(0, 8)}`;
       let clonedFacet = false;
-      try {
-        await this.forwardToEwaServerPlugin(appId, pluginPath, new Request("https://fabric-app/_health"));
-        if (typeof this.facets.clone === "function") {
-          this.facets.clone(liveFacet, trialFacet);
-          clonedFacet = true;
+      if (cloneLive) {
+        try {
+          await this.forwardToEwaServerPlugin(appId, pluginPath, new Request("https://fabric-app/_health"));
+          if (typeof this.facets.clone === "function") {
+            this.facets.clone(liveFacet, trialFacet);
+            clonedFacet = true;
+          }
+        } catch {
+          clonedFacet = false;
         }
-      } catch {
-        clonedFacet = false;
       }
 
       try {
@@ -1010,16 +1041,7 @@ export class Boot extends DurableObject<BootEnv> {
       );
     }
 
-    const liveFacet = `ewa-srv-${appId}`;
     const previewFacet = `preview-${appId}-pr-${prId}-${crypto.randomUUID().slice(0, 8)}`;
-    try {
-      await this.forwardToEwaServerPlugin(appId, pluginPath, new Request("https://fabric-app/_health"));
-      if (typeof this.facets.clone === "function") {
-        this.facets.clone(liveFacet, previewFacet);
-      }
-    } catch {
-      // fall back to fresh ephemeral facet
-    }
 
     try {
       const PluginClass = this.loadEwaServerPluginClass(
@@ -1088,7 +1110,12 @@ export class Boot extends DurableObject<BootEnv> {
     return pub;
   }
 
-  async trialPullRequest(appId: string, prId: number, senderKey: string): Promise<{ ok: boolean; status: number; error?: string; trial?: TrialReport }> {
+  async trialPullRequest(
+    appId: string,
+    prId: number,
+    senderKey: string,
+    allowServerExecution = false,
+  ): Promise<{ ok: boolean; status: number; error?: string; trial?: TrialReport }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
     const allowed = await this.checkRateLimit("trial", senderKey, 25, HOUR_MS, 250);
     if (!allowed) return { ok: false, status: 429, error: "Trial rate limit reached." };
@@ -1109,7 +1136,10 @@ export class Boot extends DurableObject<BootEnv> {
     const applied = applyChanges(baseFiles, JSON.parse(pr.changes_json));
     if (!applied.ok) return { ok: false, status: applied.status, error: applied.error };
 
-    const trial = await this.trialFiles(appId, applied.files, `pr-${prId}`);
+    const trial = await this.trialFiles(appId, applied.files, `pr-${prId}`, {
+      allowServerExecution,
+      cloneLive: false,
+    });
     this.ctx.storage.sql.exec("UPDATE pull_requests SET last_trial_json = ? WHERE id = ?", JSON.stringify(trial), prId);
     return { ok: true, status: 200, trial };
   }

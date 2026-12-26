@@ -39,6 +39,25 @@ const EWA_DEMO_CSP =
 const EWA_PERMISSIONS_POLICY =
   "accelerometer=(), autoplay=(self), bluetooth=(), camera=(), clipboard-write=(self), display-capture=(), fullscreen=(self), gamepad=(self), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(self), midi=(), payment=(), publickey-credentials-create=(self), publickey-credentials-get=(self), screen-wake-lock=(self), serial=(), usb=(), web-share=(self), xr-spatial-tracking=()";
 
+const DEPLOY_TO_CLOUDFLARE_URL =
+  "https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-ewa";
+
+function buildPreviewCsp(origin: string): string {
+  return [
+    "sandbox allow-scripts allow-forms",
+    `default-src ${origin} data: blob:`,
+    `script-src ${origin} blob:`,
+    `worker-src ${origin} blob:`,
+    `style-src ${origin} 'unsafe-inline'`,
+    `img-src ${origin} data: blob:`,
+    `connect-src ${origin}`,
+    "object-src 'none'",
+    `base-uri ${origin}`,
+    "form-action 'none'",
+    "frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*",
+  ].join("; ");
+}
+
 function senderPrefix(request: Request): string {
   const ip = request.headers.get("cf-connecting-ip") ?? "local";
   return ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip;
@@ -264,6 +283,8 @@ function buildHelp(origin: string, appId: string, version: number): string {
     `- Shared data: ${origin}${prefix}/data/${version}`,
     `- All apps:   ${origin}/api/apps`,
     `- Fork guide: ${origin}${prefix}/fork`,
+    `- Deploy full copy to your Cloudflare account: ${DEPLOY_TO_CLOUDFLARE_URL}`,
+    `- One-command CLI fork: curl -sSL ${origin}${prefix}/fork.mjs | node - --dir=./my-${appId}`,
   ];
   if (appId === "survey") {
     lines.push(`- Live server-plugin route (Dynamic Worker facet): ${origin}/demos/survey/answer?survey=demo`);
@@ -272,13 +293,159 @@ function buildHelp(origin: string, appId: string, version: number): string {
     "",
     `To propose a change (no account required), POST prose or JSON to ${origin}${prefix}/pull-requests:`,
     `{"note": "Describe change", "base": ${version}, "changes": [{"path": "...", "old": "...", "new": "..."}]}`,
-    `Each patch PR gets an instant live preview URL (${origin}${appId === "workbench" ? "/demos/beats" : `/demos/${appId}`}/_preview/pr/<id>/) and cloned-facet trial (POST ${origin}${prefix}/pull-requests/<id>/trial).`,
+    `Client PR previews (${origin}${appId === "workbench" ? "/demos/beats" : `/demos/${appId}`}/_preview/pr/<id>/) run in an opaque-origin sandbox (no cookies/storage/external network). Server Dynamic Worker PR previews and trials require owner sign-in; fork to your own Cloudflare account to run modified server code.`,
     "",
     `Interactive browser editor for this app: ${origin}/?inspect=${appId}`,
     `To ask a question (no account required), POST plain text to ${origin}${prefix}/inbox.`,
     `Owner-only direct editing MCP (incl. merge_pr): POST ${origin}${prefix}/mcp.`,
   );
   return lines.join("\n");
+}
+
+function renderForkMarkdown(origin: string, appId: string, version: number): string {
+  const prefix = fabricPrefix(appId);
+  return [
+    `# Fork "${appId}" (v${version})`,
+    "",
+    "Run your own isolated copy in your own Cloudflare account so your code, data, and runtime limits belong entirely to you.",
+    "",
+    "## Option A — 1-click Deploy to Cloudflare (full runtime + Durable Objects + Worker Loader)",
+    DEPLOY_TO_CLOUDFLARE_URL,
+    "",
+    "## Option B — One-command CLI / agent fork (no GitHub required)",
+    "```sh",
+    `curl -sSL ${origin}${prefix}/fork.mjs -o fork.mjs && node fork.mjs --app=${appId} --dir=./fabric-fork-${appId}`,
+    `cd fabric-fork-${appId} && npx wrangler deploy`,
+    "```",
+    "",
+    "## Inspect this version over Fabric",
+    `- Manifest: ${origin}${prefix}`,
+    `- Source map: ${origin}${prefix}/source/${version}`,
+    `- Shared data: ${origin}${prefix}/data/${version}`,
+    `- Fork script: ${origin}${prefix}/fork.mjs`,
+    "",
+    "## Security boundaries on this host",
+    "- Client PR previews run in an opaque-origin CSP sandbox (no cookies, passkey sessions, localStorage/IndexedDB/OPFS, or external network egress).",
+    "- Server-side Dynamic Worker PR previews and trials require owner sign-in and never clone live facet data.",
+    "",
+  ].join("\n");
+}
+
+function renderForkScript(origin: string, defaultAppId: string): string {
+  const safeOrigin = JSON.stringify(origin);
+  const safeDefaultApp = JSON.stringify(defaultAppId);
+  const safeDeployUrl = JSON.stringify(DEPLOY_TO_CLOUDFLARE_URL);
+  return `#!/usr/bin/env node
+// Zero-dependency Fabric fork helper for ${origin}
+// Fetches content-addressed source + public data snapshots and writes a
+// standalone Cloudflare Workers project ready for \`npx wrangler deploy\`.
+import fs from "node:fs";
+import path from "node:path";
+
+const ORIGIN = ${safeOrigin};
+const DEFAULT_APP = ${safeDefaultApp};
+const DEPLOY_URL = ${safeDeployUrl};
+
+const args = process.argv.slice(2);
+const readFlag = (name, fallback) => {
+  const hit = args.find((a) => a.startsWith("--" + name + "="));
+  return hit ? hit.slice(name.length + 3) : fallback;
+};
+
+const appId = readFlag("app", DEFAULT_APP);
+if (!/^[a-z0-9-]+$/.test(appId)) {
+  throw new Error("Invalid --app value: " + appId);
+}
+const outDir = path.resolve(readFlag("dir", "./fabric-fork-" + appId));
+const prefix = appId === "workbench" ? "/_fabric" : "/demos/" + appId + "/_fabric";
+
+function isSafeRelative(p) {
+  if (typeof p !== "string" || !p || p.startsWith("/") || p.includes("\\\\")) return false;
+  const parts = p.split("/");
+  return parts.every((seg) => seg && seg !== "." && seg !== "..");
+}
+
+async function main() {
+  const manifestRes = await fetch(ORIGIN + prefix + "/source/live", {
+    headers: { Accept: "application/json" },
+  });
+  if (!manifestRes.ok) {
+    throw new Error("Failed to fetch source manifest: HTTP " + manifestRes.status);
+  }
+  const files = await manifestRes.json();
+  const paths = Object.keys(files).sort();
+  if (paths.length === 0) throw new Error("Empty source manifest for " + appId);
+
+  const isClientDemo = appId !== "workbench" && paths.includes("app.html");
+  const codeRoot = isClientDemo ? path.join(outDir, "public") : path.join(outDir, "snapshot");
+  fs.mkdirSync(codeRoot, { recursive: true });
+
+  for (const rel of paths) {
+    if (!isSafeRelative(rel)) continue;
+    const encoded = rel.split("/").map(encodeURIComponent).join("/");
+    const res = await fetch(ORIGIN + prefix + "/source/live/" + encoded);
+    if (!res.ok) throw new Error("Failed to fetch " + rel + ": HTTP " + res.status);
+    const body = await res.text();
+    const dest = path.join(codeRoot, rel);
+    const resolved = path.resolve(dest);
+    if (!resolved.startsWith(codeRoot + path.sep)) {
+      throw new Error("Refusing path outside target directory: " + rel);
+    }
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, body);
+  }
+
+  const dataRes = await fetch(ORIGIN + prefix + "/data/live", {
+    headers: { Accept: "application/json" },
+  });
+  if (dataRes.ok) {
+    fs.writeFileSync(path.join(outDir, "data-snapshot.json"), await dataRes.text());
+  }
+
+  const workerName = "fabric-fork-" + appId;
+  const wranglerConfig = {
+    name: workerName,
+    compatibility_date: "2026-12-01",
+    assets: { directory: "./public" },
+  };
+  if (isClientDemo) {
+    fs.writeFileSync(
+      path.join(outDir, "wrangler.jsonc"),
+      JSON.stringify(wranglerConfig, null, 2) + "\\n",
+    );
+    fs.writeFileSync(
+      path.join(outDir, "package.json"),
+      JSON.stringify(
+        {
+          name: workerName,
+          private: true,
+          scripts: {
+            dev: "npx wrangler dev",
+            deploy: "npx wrangler deploy",
+          },
+        },
+        null,
+        2,
+      ) + "\\n",
+    );
+  }
+
+  console.log("Forked " + paths.length + " files from " + ORIGIN + prefix + " into " + outDir);
+  if (isClientDemo) {
+    console.log("Next steps:");
+    console.log("  cd " + outDir);
+    console.log("  npx wrangler deploy");
+  } else {
+    console.log("For full Durable Object + Dynamic Worker hosting, deploy your own copy:");
+    console.log("  " + DEPLOY_URL);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`;
 }
 
 function renderForkPage(origin: string, appId: string, version: number): string {
@@ -297,20 +464,33 @@ function renderForkPage(origin: string, appId: string, version: number): string 
   <main class="shell">
     <p><a href="${appId === "workbench" ? "/" : `/demos/${appId}/`}">← Back to ${appId}</a></p>
     <h1>Fork "${appId}" (v${version})</h1>
-    <p class="subtitle">Inspect this app's SHA-256 content-addressed source tree, run your own copy of fabric-ewa, or submit a PR back over HTTP.</p>
+    <p class="subtitle">Run an isolated copy inside your own Cloudflare account. Untrusted PR previews on this host stay sandboxed (opaque origin, no cookies/storage/external network), and server-side Dynamic Worker previews require owner sign-in.</p>
     <section class="panel">
-      <h2>1. Inspect version ${version}</h2>
+      <h2>Option A — 1-click Deploy to Cloudflare</h2>
+      <p>Forks <code>PaulKinlan/fabric-ewa</code> into your own GitHub and Cloudflare account with its own Durable Object, Worker Loader, and bindings.</p>
+      <p><a class="btn primary" href="${DEPLOY_TO_CLOUDFLARE_URL}" target="_blank" rel="noopener noreferrer">Deploy to Cloudflare</a></p>
+    </section>
+    <section class="panel">
+      <h2>Option B — One-command CLI / agent fork</h2>
+      <p>Pulls the content-addressed source snapshot and public data without needing GitHub, then prepares a standalone project for your own Cloudflare account.</p>
+      <pre><code>curl -sSL ${origin}${prefix}/fork.mjs -o fork.mjs
+node fork.mjs --app=${appId} --dir=./fabric-fork-${appId}
+cd fabric-fork-${appId} && npx wrangler deploy</code></pre>
+      <p><a href="${prefix}/fork.mjs">View fork.mjs</a></p>
+    </section>
+    <section class="panel">
+      <h2>Inspect version ${version}</h2>
       <pre><code>curl -sS -H "Accept: application/json" ${origin}${prefix}
 curl -sS ${origin}${prefix}/source/${version}
 curl -sS ${origin}${prefix}/data/${version}</code></pre>
     </section>
     <section class="panel">
-      <h2>2. Run locally</h2>
+      <h2>Run full repo locally</h2>
       <pre><code>git clone https://github.com/PaulKinlan/fabric-ewa.git
 cd fabric-ewa && npm install && npm run dev</code></pre>
     </section>
     <section class="panel">
-      <h2>3. Service Worker note</h2>
+      <h2>Service Worker note</h2>
       <p>If your app registers a scope-<code>/</code> Service Worker for offline caching or client-side routing, bypass <code>/_fabric</code>, <code>/_fabric/*</code>, and <code>/_preview/*</code> in its <code>fetch</code> handler so navigations always reach the Worker.</p>
     </section>
   </main>
@@ -323,12 +503,18 @@ function injectFabricIntoHtml(html: string, origin: string, appId: string, prId?
   let out = html;
 
   // In PR preview mode, rewrite cross-demo relative links (e.g. ../reading-list/library.js)
-  // so they resolve to the sibling app's live path instead of escaping the preview prefix.
+  // so they resolve to the sibling app's live path, and NEVER inject /fabric-embed.js
+  // into untrusted PR HTML running inside an opaque-origin sandbox.
   if (prId !== undefined) {
     out = out.replace(/(href|src)=["']\.\.\/([^"']+)["']/gi, '$1="/demos/$2"');
     if (/<html\b/i.test(out)) {
       out = out.replace(/<html\b/i, `<html data-fabric-pr="${prId}"`);
     }
+    const notice = `<div style="font:12px/1.4 system-ui,sans-serif;padding:6px 10px;background:#fef3c7;color:#78350f;border-bottom:1px solid #f59e0b">Sandboxed PR #${prId} preview — opaque origin (no cookies, storage, or external network).</div>`;
+    if (/<body\b[^>]*>/i.test(out)) {
+      out = out.replace(/<body\b[^>]*>/i, (openTag) => `${openTag}${notice}`);
+    }
+    return out;
   }
 
   const tags = `  <link rel="fabric" href="${prefix}">\n  <script type="module" src="/fabric-embed.js"></script>\n`;
@@ -634,14 +820,47 @@ async function handleFabricRoute(
     return jsonRes(await boot.listVersions(appId, owner.ok));
   }
 
+  if (subPath === "/fork.mjs" && method === "GET") {
+    return new Response(renderForkScript(origin, appId), {
+      status: 200,
+      headers: {
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Cache-Control": "no-cache",
+        ...BASE_HEADERS,
+        ...publicCorsHeaders(request),
+      },
+    });
+  }
+
   if (subPath === "/fork" && method === "GET") {
     const live = await boot.getLiveVersion(appId);
+    const accept = (request.headers.get("accept") ?? "").toLowerCase();
+    if (accept.includes("text/markdown") && !accept.includes("text/html")) {
+      return new Response(renderForkMarkdown(origin, appId, live.id), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/markdown; charset=utf-8",
+          "Link": `<${prefix}>; rel="fabric"`,
+          "Vary": "Accept",
+          ...BASE_HEADERS,
+          ...publicCorsHeaders(request),
+        },
+      });
+    }
+    if (accept.includes("text/plain") && !accept.includes("text/html")) {
+      return textRes(renderForkMarkdown(origin, appId, live.id), 200, {
+        "Link": `<${prefix}>; rel="fabric"`,
+        "Vary": "Accept",
+        ...publicCorsHeaders(request),
+      });
+    }
     return new Response(renderForkPage(origin, appId, live.id), {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Link": `<${prefix}>; rel="fabric"`,
         "Content-Security-Policy": WORKBENCH_CSP,
+        "Vary": "Accept",
         ...BASE_HEADERS,
       },
     });
@@ -756,7 +975,13 @@ async function handleFabricRoute(
 
   const trialMatch = subPath.match(/^\/pull-requests\/(\d+)\/trial$/);
   if (trialMatch && method === "POST") {
-    const res = await boot.trialPullRequest(appId, Number(trialMatch[1]), senderPrefix(request));
+    const owner = await resolveAuthContext(request, env, boot);
+    const res = await boot.trialPullRequest(
+      appId,
+      Number(trialMatch[1]),
+      senderPrefix(request),
+      owner.ok,
+    );
     return jsonRes(res, res.status);
   }
 
@@ -912,9 +1137,21 @@ export default {
       return boot.forwardToEwaServerPlugin("survey", "collect.js", innerReq);
     }
 
-    // 7b. Live PR preview for survey server plugin (cloned ephemeral Dynamic Worker facet)
+    // 7b. Live PR preview for survey server plugin (owner-only, fresh ephemeral facet)
     const surveyPrAnswerMatch = pathname.match(/^\/demos\/survey\/_preview\/pr\/(\d+)\/answer$/);
     if (surveyPrAnswerMatch && (method === "GET" || method === "POST")) {
+      const owner = await resolveAuthContext(request, env, boot);
+      if (!owner.ok) {
+        return jsonRes(
+          {
+            ok: false,
+            error:
+              "Owner sign-in required to run server-side PR previews. Fork to your own Cloudflare account to run modified server code.",
+            forkUrl: `${url.origin}/demos/survey/_fabric/fork`,
+          },
+          403,
+        );
+      }
       const prId = Number(surveyPrAnswerMatch[1]);
       const innerUrl = new URL(`/answer${url.search}`, "https://fabric-app");
       const innerReq = new Request(innerUrl.href, {
@@ -961,10 +1198,12 @@ export default {
         "X-Robots-Tag": "noindex, nofollow",
         "Cache-Control": "no-store",
         ...BASE_HEADERS,
+        ...(!isAppHtml ? publicCorsHeaders(request) : {}),
       };
       if (isAppHtml) {
         headers["Link"] = `</demos/${appId}/_fabric>; rel="fabric"`;
-        headers["Content-Security-Policy"] = EWA_DEMO_CSP;
+        headers["Content-Security-Policy"] = buildPreviewCsp(url.origin);
+        headers["Referrer-Policy"] = "no-referrer";
         headers["Permissions-Policy"] = EWA_PERMISSIONS_POLICY;
       }
       return new Response(method === "HEAD" ? null : body, { status: 200, headers });
@@ -1000,6 +1239,7 @@ export default {
         "X-Fabric-Version": String(file.version),
         "Cache-Control": "no-cache",
         ...BASE_HEADERS,
+        ...(!isAppHtml ? publicCorsHeaders(request) : {}),
       };
       if (isAppHtml) {
         headers["Link"] = `</demos/${appId}/_fabric>; rel="fabric"`;

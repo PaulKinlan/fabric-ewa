@@ -292,3 +292,44 @@ test("Dynamic Worker loader enforces cpuMs/subRequests limits, wall timeouts, ra
   assert.match(bootSrc, /faults >= MAX_CONSECUTIVE_FAULTS/);
   assert.match(workerSrc, /boot\.forwardToPrPreviewServerPlugin\(\s*"survey",\s*prId,\s*"collect\.js",\s*innerReq,\s*senderPrefix\(request\)/);
 });
+
+test("Option C + A & B: opaque-origin PR preview sandbox, owner-only server previews, fresh facets, and user-owned fork paths", async () => {
+  const fs = await import("node:fs");
+  const bootSrc = fs.readFileSync(new URL("../src/boot.ts", import.meta.url), "utf8");
+  const workerSrc = fs.readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8");
+  const headersSrc = fs.readFileSync(new URL("../public/_headers", import.meta.url), "utf8");
+
+  // Opaque-origin sandbox CSP without allow-same-origin
+  assert.match(workerSrc, /"sandbox allow-scripts allow-forms"/);
+  assert.doesNotMatch(workerSrc, /sandbox allow-scripts allow-forms allow-same-origin/);
+  assert.match(workerSrc, /"form-action 'none'"/);
+  assert.match(workerSrc, /headers\["Content-Security-Policy"\] = buildPreviewCsp\(url\.origin\);/);
+  assert.match(workerSrc, /headers\["Referrer-Policy"\] = "no-referrer";/);
+
+  // Public CORS on read-only static libs so opaque-origin previews can import modules
+  for (const prefix of ["/assets/*", "/elements/*", "/platform/*", "/std/*", "/vendor/*", "/styles.css"]) {
+    assert.ok(headersSrc.includes(prefix), `missing ${prefix} in _headers`);
+  }
+
+  // Server PR preview route gated behind resolveAuthContext
+  assert.match(
+    workerSrc,
+    /surveyPrAnswerMatch[\s\S]{0,300}const owner = await resolveAuthContext\(request, env, boot\);[\s\S]{0,450}403/,
+  );
+  // trialPullRequest receives owner.ok and never clones live data
+  assert.match(workerSrc, /boot\.trialPullRequest\(\s*appId,\s*Number\(trialMatch\[1\]\),\s*senderPrefix\(request\),\s*owner\.ok,/);
+  assert.match(bootSrc, /allowServerExecution,\s*cloneLive: false,/);
+  assert.match(bootSrc, /status: "OWNER_REQUIRED"/);
+
+  // forwardToPrPreviewServerPlugin never clones liveFacet
+  const previewFn = bootSrc.slice(
+    bootSrc.indexOf("async forwardToPrPreviewServerPlugin("),
+    bootSrc.indexOf("async mergePullRequest("),
+  );
+  assert.doesNotMatch(previewFn, /facets\.clone/);
+
+  // Options A & B on /_fabric/fork
+  assert.match(workerSrc, /https:\/\/deploy\.workers\.cloudflare\.com\/\?url=https:\/\/github\.com\/PaulKinlan\/fabric-ewa/);
+  assert.match(workerSrc, /if \(subPath === "\/fork\.mjs" && method === "GET"\)/);
+  assert.match(workerSrc, /renderForkMarkdown/);
+});
