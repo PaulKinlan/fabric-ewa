@@ -933,6 +933,12 @@ async function handleFabricRoute(
     if (vArg !== "live" && (!Number.isInteger(vArg) || vArg < 1)) {
       return jsonRes({ error: "Invalid version identifier." }, 400);
     }
+    if (new URL(request.url).searchParams.get("private") === "1") {
+      const owner = await resolveAuthContext(request, env, boot);
+      if (!owner.ok) return jsonRes({ error: "Owner authentication required to read visitor submissions." }, 403);
+      const full = await boot.getPublicData(appId, vArg, true);
+      return full ? jsonRes(full) : jsonRes({ error: "Version not found." }, 404);
+    }
     const exported = await boot.getPublicData(appId, vArg);
     return exported ? jsonRes(exported, 200, publicCorsHeaders(request)) : jsonRes({ error: "Version not found." }, 404);
   }
@@ -1119,6 +1125,10 @@ export default {
 
     // 3. Root workbench Dynamic Worker live API routes
     if (pathname === "/api/items" || /^\/api\/items\/\d+$/.test(pathname)) {
+      if (method !== "GET" && method !== "HEAD") {
+        const refused = await boot.checkPublicWrite("items", method, senderPrefix(request));
+        if (refused) return jsonRes({ error: refused.error }, refused.status);
+      }
       return boot.forwardToLiveApp(request);
     }
 
@@ -1155,6 +1165,10 @@ export default {
 
     // 7. Option C live server-plugin route for survey (collect.js in Dynamic Worker facet)
     if (pathname === "/demos/survey/answer" && (method === "GET" || method === "POST")) {
+      if (method === "POST") {
+        const refused = await boot.checkPublicWrite("survey", method, senderPrefix(request));
+        if (refused) return textRes(refused.error, refused.status);
+      }
       const innerUrl = new URL(`/answer${url.search}`, "https://fabric-app");
       const innerReq = new Request(innerUrl.href, {
         method,

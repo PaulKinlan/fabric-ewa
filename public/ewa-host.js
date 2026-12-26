@@ -298,14 +298,14 @@ function startPlugin(manifest, source, isUser = false) {
           });
           logTrace(`${manifest.id}: items.toggle #${msg.arg.id}`, res.ok ? "ok" : "deny");
           broadcastEvent("items:changed", { op: "toggle" });
-          return reply(res.ok, true);
+          return reply(res.ok, true, res.ok ? undefined : (await res.json().catch(() => ({}))).error);
         }
         if (msg.service === "items" && msg.op === "remove") {
           if (!perms.has("items:write")) return reply(false, null, "Permission denied: items:write");
           const res = await fetch(`/api/items/${Number(msg.arg.id)}`, { method: "DELETE" });
           logTrace(`${manifest.id}: items.remove #${msg.arg.id}`, res.ok ? "ok" : "deny");
           broadcastEvent("items:changed", { op: "remove" });
-          return reply(res.ok, true);
+          return reply(res.ok, true, res.ok ? undefined : (await res.json().catch(() => ({}))).error);
         }
         if (msg.service === "theme" && msg.op === "set") {
           if (!perms.has("theme")) {

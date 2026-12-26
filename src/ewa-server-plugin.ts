@@ -26,6 +26,10 @@ export const DEFAULT_SURVEY_SEED = {
   ],
 };
 
+// Part of the key that decides when a running plugin is replaced. Change it whenever the harness
+// below changes: the plugin's own source hash stays the same, so a deployed fix would not load.
+export const HARNESS_REVISION = "h2";
+
 export function wrapEwaServerPlugin(
   pluginSource: string,
   seedCollections: Record<string, Array<Record<string, unknown>>> = DEFAULT_SURVEY_SEED,
@@ -36,6 +40,16 @@ export function wrapEwaServerPlugin(
 import pluginMain, { manifest } from "./plugin.js";
 
 const SEED_DATA = ${seedJson};
+
+// Only collections the host itself seeded are public. Anything a visitor sends, such as survey
+// answers, is withheld from the export unless the host asks for it on the owner's behalf.
+const PUBLIC_COLLECTIONS = new Set(Object.keys(SEED_DATA));
+
+// Shown above any form a plugin serves. It is added here, not in the plugin, because the host
+// decides who can read what a form collects.
+const FORM_NOTICE =
+  "<p><small>This demo stores what you send. Only its owner can read it. The number of answers is public. " +
+  "Please leave out personal details.</small></p>";
 
 const HTML_CSP =
   "default-src 'none'; style-src 'self' 'unsafe-inline'; form-action 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
@@ -202,12 +216,18 @@ export class ServerPluginFacet extends DurableObject {
 
     if (routePath === "_share" && method === "GET") {
       const rows = [...this.ctx.storage.sql.exec("SELECT collection, value_json FROM collections ORDER BY collection, id")];
+      const includePrivate = url.searchParams.get("private") === "1";
       const out = {};
+      const withheld = {};
       for (const r of rows) {
+        if (!includePrivate && !PUBLIC_COLLECTIONS.has(r.collection)) {
+          withheld[r.collection] = (withheld[r.collection] ?? 0) + 1;
+          continue;
+        }
         if (!out[r.collection]) out[r.collection] = [];
         out[r.collection].push(JSON.parse(r.value_json));
       }
-      return Response.json({ plugin: manifest?.id ?? "unknown", collections: out });
+      return Response.json({ plugin: manifest?.id ?? "unknown", collections: out, withheld });
     }
 
     const match = this.routes.find((r) => r.method === method && r.path === routePath);
@@ -232,7 +252,7 @@ export class ServerPluginFacet extends DurableObject {
     const status = Number(result?.status ?? 200);
     if (typeof result?.html === "string") {
       // Inline the platform stylesheet link safely (no script allowed).
-      return new Response(result.html, {
+      return new Response(result.html.replace("<form", () => FORM_NOTICE + "<form"), {
         status,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
