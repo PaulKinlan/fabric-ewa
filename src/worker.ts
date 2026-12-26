@@ -40,6 +40,7 @@ const EWA_DEMO_CSP =
 const EWA_PERMISSIONS_POLICY =
   "accelerometer=(), autoplay=(self), bluetooth=(), camera=(), clipboard-write=(self), display-capture=(), fullscreen=(self), gamepad=(self), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(self), midi=(), payment=(), publickey-credentials-create=(self), publickey-credentials-get=(self), screen-wake-lock=(self), serial=(), usb=(), web-share=(self), xr-spatial-tracking=()";
 
+const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
 const DEPLOY_TO_CLOUDFLARE_URL =
   "https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-ewa";
 
@@ -261,6 +262,7 @@ function buildHelp(origin: string, appId: string, version: number): string {
   const prefix = fabricPrefix(appId);
   const lines = [
     `This is "${appId}" hosted on fabric-ewa (Fabric Boot DO + Extensible Web Apps).`,
+    `It speaks the Fabric protocol: ${FABRIC_PROTOCOL_URL}`,
     "",
     `Live version ${version}:`,
     `- Source map: ${origin}${prefix}/source/${version}`,
@@ -586,6 +588,7 @@ async function handleFabricRoute(
       return jsonRes(
         {
           app: appUrl,
+          protocol: FABRIC_PROTOCOL_URL,
           version: String(live.id),
           source: `${prefix}/source/${live.id}`,
           data: `${prefix}/data/${live.id}`,
