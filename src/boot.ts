@@ -970,6 +970,14 @@ export class Boot extends DurableObject<BootEnv> {
     }));
   }
 
+  // Open pull requests across every app, without their contents.
+  async listOpenPullRequests(): Promise<Array<{ id: number; appId: string; note: string; author: string | null; at: number }>> {
+    this.ensureSchema();
+    return this.sqlExec<{ id: number; app_id: string; note: string; author: string | null; at: number }>(
+      "SELECT id, app_id, substr(note, 1, 280) AS note, author, at FROM pull_requests WHERE hidden = 0 AND status IN ('open', 'queued') ORDER BY id DESC LIMIT 50",
+    ).map((r) => ({ id: r.id, appId: r.app_id, note: r.note, author: r.author ?? null, at: r.at }));
+  }
+
   // Owner moderation. Every action can be reversed and no row is deleted. Callers must check for
   // an owner first.
   async moderatePullRequest(
@@ -1299,6 +1307,18 @@ export class Boot extends DurableObject<BootEnv> {
       Date.now(),
     );
     return { ok: true, status: 200, conversation, reply };
+  }
+
+  // Conversations across every app, newest first. Callers must check for an owner first.
+  async listInboxThreads(): Promise<Array<{ appId: string; conversation: string; messages: number; firstMessage: string; at: number }>> {
+    this.ensureSchema();
+    return this.sqlExec<{ app_id: string; conversation: string; messages: number; first_id: number; at: number; body: string }>(
+      `SELECT t.app_id, t.conversation, t.messages, t.first_id, t.at, substr(m.body, 1, 280) AS body
+       FROM (SELECT app_id, conversation, count(*) AS messages, min(id) AS first_id, max(id) AS last_id, max(at) AS at
+             FROM inbox_messages GROUP BY app_id, conversation ORDER BY last_id DESC LIMIT 50) t
+       JOIN inbox_messages m ON m.id = t.first_id
+       ORDER BY t.last_id DESC`,
+    ).map((r) => ({ appId: r.app_id, conversation: r.conversation, messages: r.messages, firstMessage: r.body, at: r.at }));
   }
 
   async getInboxThread(appId: string, conversation: string): Promise<Array<{ author: string; body: string; at: number }> | null> {

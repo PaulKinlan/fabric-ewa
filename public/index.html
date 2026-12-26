@@ -117,6 +117,10 @@
           <div id="owner-auth-status" class="status-line" aria-live="polite"></div>
         </div>
         <div id="fabric-pr-list" class="queue-list"></div>
+        <div id="fabric-other-prs" hidden>
+          <h3>Open in other apps</h3>
+          <div id="fabric-other-pr-list" class="queue-list"></div>
+        </div>
       </div>
 
       <div data-fpanel="data" hidden>
@@ -125,6 +129,15 @@
       </div>
 
       <div data-fpanel="inbox" hidden>
+        <p id="fabric-inbox-note" class="muted-text"></p>
+        <div id="fabric-inbox-owner" hidden>
+          <div class="plugin-row-top">
+            <h3>Conversations in all apps</h3>
+            <button type="button" id="refresh-inbox-btn" class="small-btn">Refresh</button>
+          </div>
+          <div id="fabric-inbox-threads" class="queue-list"></div>
+        </div>
+        <h3 id="fabric-inbox-heading">New conversation</h3>
         <div id="fabric-inbox-log" class="inbox-log"></div>
         <form id="fabric-inbox-form" class="row-form">
           <input id="fabric-inbox-input" type="text" required placeholder="Ask about plugins, facets, trials, or source files…">

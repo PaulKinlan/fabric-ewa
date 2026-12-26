@@ -472,7 +472,7 @@ async function refreshAuthStatus() {
   }
   renderAuthState();
   // The owner sees hidden pull requests and extra buttons, so the list depends on who is signed in.
-  if (state.inspectApp && state.auth.authorized !== wasAuthorized) await loadFabricPrs();
+  if (state.inspectApp && state.auth.authorized !== wasAuthorized) await Promise.all([loadFabricPrs(), loadInboxThreads()]);
 }
 
 function formatDate(ts) {
@@ -869,8 +869,7 @@ function openInspectorFor(appId, { tab = "source", file = null, pr = null, sync 
   const sel = document.getElementById("fabric-app-select");
   if (sel) sel.value = validApp;
   if (changedApp) {
-    inboxConv = null;
-    clearNode(document.getElementById("fabric-inbox-log"));
+    startNewConversation();
   }
   document.getElementById("fabric-file-path").textContent = file || "Select a file";
   document.getElementById("fabric-file-hash").textContent = "";
@@ -885,6 +884,8 @@ function openInspectorFor(appId, { tab = "source", file = null, pr = null, sync 
   if (sync) syncUrl({ replace });
   loadFabricSource(file);
   loadFabricPrs();
+  loadOtherPrs();
+  loadInboxThreads();
   loadFabricData();
   postHeight();
 }
@@ -1126,7 +1127,10 @@ async function loadFabricPrs() {
   }
   postHeight();
 }
-document.getElementById("refresh-prs-btn").addEventListener("click", loadFabricPrs);
+document.getElementById("refresh-prs-btn").addEventListener("click", () => {
+  loadFabricPrs();
+  loadOtherPrs();
+});
 
 async function loadFabricData() {
   const res = await fetch(`${fabricBaseFor(state.inspectApp)}/data/live`);
@@ -1134,6 +1138,93 @@ async function loadFabricData() {
 }
 
 let inboxConv = null;
+
+function appTitle(appId) {
+  return state.apps.find((a) => a.id === appId)?.title ?? appId;
+}
+
+// Pull requests are listed per app, so ones sent to another app are easy to miss.
+async function loadOtherPrs() {
+  const box = document.getElementById("fabric-other-prs");
+  const listEl = document.getElementById("fabric-other-pr-list");
+  const res = await fetch("/_fabric/open-pull-requests");
+  const all = res.ok ? (await res.json()).pullRequests || [] : [];
+  const others = all.filter((pr) => pr.appId !== state.inspectApp);
+  clearNode(listEl);
+  box.hidden = others.length === 0;
+  for (const pr of others) {
+    const openBtn = el("button", { type: "button", className: "small-btn", textContent: "View" });
+    openBtn.addEventListener("click", () => {
+      openInspectorFor(pr.appId, { tab: "prs", pr: pr.id, sync: true });
+    });
+    listEl.appendChild(
+      el("div", { className: "queue-item" }, [
+        el("div", { className: "plugin-row-top" }, [
+          el("strong", { textContent: `${appTitle(pr.appId)} #${pr.id}` }),
+          openBtn,
+        ]),
+        el("p", { className: "muted-text", textContent: `${pr.note} · ${formatDate(pr.at)}` }),
+      ]),
+    );
+  }
+  postHeight();
+}
+
+function startNewConversation() {
+  inboxConv = null;
+  clearNode(document.getElementById("fabric-inbox-log"));
+  document.getElementById("fabric-inbox-heading").textContent = `New conversation with ${appTitle(state.inspectApp)}`;
+}
+
+async function openInboxThread(appId, conversation) {
+  const res = await fetch(`${fabricBaseFor(appId)}/inbox/${conversation}`, { headers: { Accept: "application/json" } });
+  if (!res.ok) return;
+  const { messages } = await res.json();
+  if (state.inspectApp !== appId) openInspectorFor(appId, { tab: "inbox", sync: true });
+  inboxConv = conversation;
+  const heading = document.getElementById("fabric-inbox-heading");
+  heading.textContent = `Conversation with ${appTitle(appId)}`;
+  const log = document.getElementById("fabric-inbox-log");
+  clearNode(log);
+  for (const m of messages) {
+    const who = m.author === "them" ? "Visitor" : "Automatic reply";
+    log.appendChild(el("div", { className: "msg", textContent: `${who}, ${formatDate(m.at)}\n${m.body}` }));
+  }
+  heading.scrollIntoView({ behavior: "smooth", block: "start" });
+  postHeight();
+}
+
+async function loadInboxThreads() {
+  const isOwner = state.auth.authorized;
+  document.getElementById("fabric-inbox-owner").hidden = !isOwner;
+  document.getElementById("fabric-inbox-note").textContent = isOwner
+    ? "Messages sent here get an automatic reply, and anything you send joins the conversation as a visitor."
+    : "Messages get an automatic reply. The site owner can read them.";
+  if (!isOwner) return;
+  const listEl = document.getElementById("fabric-inbox-threads");
+  const res = await fetch("/_fabric/inbox");
+  const threads = res.ok ? (await res.json()).conversations || [] : null;
+  clearNode(listEl);
+  if (!threads || threads.length === 0) {
+    listEl.appendChild(el("p", { className: "muted-text", textContent: threads ? "No messages yet." : "Could not load messages." }));
+    return;
+  }
+  for (const t of threads) {
+    const readBtn = el("button", { type: "button", className: "small-btn", textContent: "Read" });
+    readBtn.addEventListener("click", () => openInboxThread(t.appId, t.conversation));
+    listEl.appendChild(
+      el("div", { className: "queue-item" }, [
+        el("div", { className: "plugin-row-top" }, [el("strong", { textContent: appTitle(t.appId) }), readBtn]),
+        el("p", { className: "msg-preview", textContent: t.firstMessage }),
+        el("p", { className: "muted-text", textContent: `${t.messages} messages · ${formatDate(t.at)}` }),
+      ]),
+    );
+  }
+  postHeight();
+}
+
+document.getElementById("refresh-inbox-btn").addEventListener("click", loadInboxThreads);
+
 document.getElementById("fabric-inbox-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const input = document.getElementById("fabric-inbox-input");
