@@ -110,7 +110,7 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric/auth/*` | `GET/POST/PUT/DELETE` | Public / Session / Owner | Passkey registration/sign-in, profile, passkey management, and user role administration |
 | `/_fabric/source` | `POST` | Owner | Trial-run and publish a new version immediately |
 | `/_fabric/undo` | `POST` | Owner | Reverses one published version on top of current head, keeping later versions. Returns `409` if a later version changed the same files |
-| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`search`, `read`, `list_apps`, `history`, `trial_pr`, `publish`, `undo`) |
+| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `publish`, `undo`) |
 
 ## Authentication & owner model
 
