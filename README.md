@@ -12,39 +12,23 @@ A clean-room hybrid runtime combining Steve Krouse's [Fabric](https://stevekrous
 The runtime keeps **control plane**, **versioned app logic**, and **app data** strictly separated so unmerged pull requests and untrusted edits cannot mutate core state or leak live data.
 
 ```mermaid
-flowchart TD
-  subgraph Client["Browser"]
-    Shell["Trusted Host Shell<br/>/demos/&lt;app&gt;/_preview/pr/&lt;id&gt;/shell<br/>(WORKBENCH_CSP, preview-shell.js)"]
-    Iframe["Opaque-Origin PR Iframe<br/>sandbox='allow-scripts allow-forms'<br/>(preview-bridge.js, origin: null)"]
-    LiveOPFS["Live OPFS / IndexedDB"]
-    DraftOPFS["Shadow OPFS Draft<br/>fabric-pr-drafts/&lt;app&gt;-pr-&lt;id&gt;/"]
-    Shell -->|"MessageChannel (fs.*, kv.*)"| Iframe
-    Shell --> DraftOPFS
-    Shell -.->|"Explicit human click only:<br/>Copy / Promote"| LiveOPFS
-  end
-
-  subgraph Edge["Cloudflare Worker (src/worker.ts)"]
-    Router["HTTP + Fabric Router<br/>(Passkey / ADMIN_TOKEN auth)"]
-    Static["Read-only Static Runtime<br/>/platform, /assets, /std, /elements<br/>(CORS: *)"]
-  end
-
-  subgraph DO["Boot SQLite Durable Object (src/boot.ts)"]
-    Control["Control Plane SQLite<br/>versions, pull_requests, users, passkeys,<br/>sessions, inbox_threads, rate_limits,<br/>faults:&lt;codeKey&gt; KV"]
-    LiveFacet["Live Dynamic Worker Facet<br/>env.LOADER (no_nodejs_compat,<br/>env: {}, globalOutbound: null,<br/>cpuMs: 50, subRequests: 10)"]
-    PreviewFacet["Ephemeral Trial / PR Facet<br/>Fresh seeded SQLite (no live clone)<br/>cpuMs: 25, subRequests: 5<br/>2.5s timeout + 3-strike breaker"]
-    Control -->|"loads codeKey"| LiveFacet
-    Control -->|"owner-only preview/trial"| PreviewFacet
-  end
-
-  Router --> Control
-  Router --> Static
+flowchart LR
+  Client["Browser or agent"] --> Worker["Worker<br/>routes, sign-in, headers"]
+  Worker --> Assets["Static assets<br/>and EWA platform"]
+  Worker --> Boot["Boot Durable Object<br/>versions, pull requests, users"]
+  Boot --> DB[("Boot SQLite")]
+  Boot -->|"loads app code"| Facet["Dynamic Worker facet<br/>no network, no bindings"]
+  Facet --> AppDB[("App's own SQLite")]
+  Boot --> AI["Workers AI<br/>inbox replies"]
 ```
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the detailed diagrams: request routing, how a change becomes a live version, where submitted code runs, sign-in, stored data, deployment, and the known limitations.
 
 ### Three-layer separation
 
-1. **Control plane (`Boot` SQLite Durable Object)** — Stores `versions`, `pull_requests`, `users`, `passkeys`, `sessions`, `inbox_threads`, `rate_limits`, and per-revision fault counters (`ctx.storage.kv`). App code never receives bindings to `Boot` or any external service.
+1. **Control plane (`Boot` SQLite Durable Object)** — Stores `versions`, `pull_requests`, `users`, `passkeys`, `sessions`, `inbox_messages`, `rate_limits`, and per-revision fault counters (`ctx.storage.kv`). App code never receives bindings to `Boot` or any external service.
 2. **Versioned app logic (SHA-256 trees)** — Holds both the `workbench` app (`server/app.js`, `client/app.html`, `client/plugins/*.js`, `agents/curator.agent.md`) and 13 synced Extensible Web Apps demos (including `demos/survey/collect.js`, which runs `runs: "server"` straight out of the version tree).
-3. **Isolated app data** — On the server, each Dynamic Worker runs inside its own Durable Object facet with a separate SQLite database (`collections`, `kv_store`, `email_outbox`). Public data exports only expose what `GET /_share` returns. On the client, live demos use normal origin OPFS/IndexedDB, while PR previews stay isolated in shadow storage.
+3. **Isolated app data** — On the server, each Dynamic Worker runs inside its own Durable Object facet with a separate SQLite database (`items` for the workbench; `collections`, `kv_store` and `email_outbox` for the survey plugin). Public data exports only expose what `GET /_share` returns. On the client, live demos use normal origin OPFS/IndexedDB, while PR previews stay isolated in shadow storage.
 
 ### Dynamic Worker containment
 
