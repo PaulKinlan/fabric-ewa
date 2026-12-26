@@ -69,6 +69,7 @@ App code is data to the control layer. Publishing a version adds rows to Boot; i
 | [public/ewa-host.js](../public/ewa-host.js) | Workbench page: plugin host, Fabric inspector and account panel |
 | [public/plugin-worker.js](../public/plugin-worker.js) | Runs one workbench plugin in a worker with no network access |
 | [public/preview-shell.js](../public/preview-shell.js), [public/preview-bridge.js](../public/preview-bridge.js) | The two sides of the sandboxed preview |
+| [public/preview-worker.js](../public/preview-worker.js) | Runs first in each worker of a sandboxed preview |
 | `public/platform`, `assets`, `std`, `elements`, `sw`, `vendor` | The built EWA platform, copied from the ExtensibleWebApps repository |
 
 ## How requests are routed
@@ -162,6 +163,7 @@ Only the owner can open these previews. The code has not been reviewed and runs 
 - **The owner check is in the shell.** The preview shell needs an owner session. A sandboxed frame sends no cookies for its own files, so the shell puts a signed token in the frame's path. It lasts one hour, works for one pull request, and is refused when the address is opened as a page.
 - **Every preview file is sandboxed.** [src/preview-headers.ts](../src/preview-headers.ts) adds `Content-Security-Policy: sandbox allow-scripts allow-forms` to each response, not only to `app.html`. The document gets an opaque origin, with no access to cookies, sessions or live storage.
 - **Storage goes through the shell.** The page at `.../shell` is trusted and runs on the main origin. It gives the iframe one message port, which can only read and write a separate draft directory. Limits are 512 KiB a file and 4 MiB a draft.
+- **Workers start from blobs.** An opaque origin cannot start a shared worker, or load a worker from the site. [public/preview-bridge.js](../public/preview-bridge.js) starts each one from a blob that imports [public/preview-worker.js](../public/preview-worker.js) and then the real script. The worker inherits the page's policy and opaque origin. Only the platform's own worker gets a port to the draft storage.
 - **Only a person can move data.** Copying live files into the draft, and promoting the draft to live, are buttons in the shell with a confirmation. The iframe cannot trigger them.
 
 Copy and promote work on the whole origin's file storage, not on one app's. The storage is shared by every demo.

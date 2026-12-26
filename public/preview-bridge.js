@@ -161,6 +161,60 @@
     }
   } catch {}
 
+  // An opaque origin cannot use a shared worker, or load a worker straight from this site. The
+  // page's policy does allow blob: workers, so start each one from a blob that imports
+  // preview-worker.js and then the real script. The platform uses a dedicated worker when SharedWorker is
+  // missing. A blob worker inherits this page's policy and its opaque origin.
+  if (window.origin === "null") {
+    const NativeWorker = window.Worker;
+    const site = new URL(document.currentScript.src).origin;
+    try {
+      delete window.SharedWorker;
+    } catch {}
+    // Reading navigator.serviceWorker throws here, which would stop the platform's script.
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: Object.assign(new EventTarget(), {
+        controller: null,
+        ready: new Promise(() => {}),
+        register: async () => {
+          throw new DOMException("A sandboxed preview has no service worker.", "SecurityError");
+        },
+        getRegistration: async () => undefined,
+        getRegistrations: async () => [],
+      }),
+    });
+    window.Worker = class extends NativeWorker {
+      constructor(url, options) {
+        const target = new URL(url, document.baseURI);
+        if (target.origin !== site || target.protocol === "blob:" || options?.type !== "module") {
+          super(url, options);
+          return;
+        }
+        const first = `${site}/preview-worker.js?for=${encodeURIComponent(target.href)}`;
+        // Chrome does not start a module worker from an opaque origin's blob, so this is a classic
+        // worker that imports the module. It holds messages until the module can receive them.
+        const source = `const held = [];
+const hold = (event) => { event.stopImmediatePropagation(); held.push(event); };
+addEventListener("message", hold);
+import(${JSON.stringify(first)}).then(() => import(${JSON.stringify(target.href)})).then(() => {
+  removeEventListener("message", hold);
+  for (const { data, ports } of held) dispatchEvent(new MessageEvent("message", { data, ports }));
+}, (error) => setTimeout(() => { throw error; }));`;
+        super(URL.createObjectURL(new Blob([source], { type: "text/javascript" })), { ...options, type: "classic" });
+        // Only the platform's own worker opens storage. Plugin workers get none.
+        if (!/^kernel(:|$)/.test(options.name ?? "")) return;
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = ({ data }) =>
+          rpc(data.op, data.args).then(
+            (value) => port1.postMessage({ id: data.id, ok: true, value }),
+            (err) => port1.postMessage({ id: data.id, error: String(err?.message ?? err) }),
+          );
+        this.postMessage({ type: "fabric:preview-storage" }, [port2]);
+      }
+    };
+  }
+
   // Best-effort Storage-compatible fallback when localStorage throws SecurityError
   // inside an opaque origin; mirrors writes asynchronously to shadow KV.
   try {
