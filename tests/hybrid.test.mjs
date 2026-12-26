@@ -502,3 +502,27 @@ test("moderation: only the owner can close or hide a pull request, and hidden on
   assert.match(body("mergePullRequest"), /pr\.hidden/);
   assert.doesNotMatch(bootSrc, /DELETE FROM pull_requests/);
 });
+
+test("MCP trial_pr runs server code for the owner, on fresh storage and without bindings or network", () => {
+  const bootSrc = fs.readFileSync(path.join(root, "src/boot.ts"), "utf8");
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+
+  assert.match(bootSrc, /trialPullRequest\(appId, Number\(args\.id\), "owner-mcp", true\)/);
+  // The owner check comes before any MCP tool runs.
+  const route = workerSrc.slice(workerSrc.indexOf('if (subPath === "/mcp"'));
+  assert.ok(route.indexOf("if (!owner.ok)") > 0);
+  assert.ok(route.indexOf("if (!owner.ok)") < route.indexOf("boot.handleMcp("));
+  // Every loaded worker gets an empty env and no outbound network.
+  const loads = bootSrc.match(/this\.env\.LOADER\.get\(/g).length;
+  assert.equal(bootSrc.match(/env: \{\},\s*globalOutbound: null,/g).length, loads);
+});
+
+test("workbench panels come before the plugin slots, so they open next to their buttons", () => {
+  const html = fs.readFileSync(path.join(root, "public/index.html"), "utf8");
+  for (const name of ["customize", "fabric", "account"]) {
+    const button = html.indexOf(`id="open-${name}-btn"`);
+    const drawer = html.indexOf(`<section id="${name}-drawer"`);
+    assert.ok(button > 0 && button < drawer);
+    assert.ok(drawer < html.indexOf('id="slot-header-extra"'));
+  }
+});

@@ -21,33 +21,16 @@
           <span id="version-badge" class="pill">v?</span>
           <a href="/_fabric" target="_blank" rel="noopener">/_fabric</a>
           <a href="/_fabric/fork" target="_blank" rel="noopener">fork</a>
-          <button type="button" id="open-customize-btn" class="primary">Customize</button>
-          <button type="button" id="open-fabric-btn">Fabric Inspector</button>
-          <button type="button" id="open-account-btn">Sign In</button>
+          <button type="button" id="open-customize-btn" aria-controls="customize-drawer" aria-expanded="false" class="primary">Customize</button>
+          <button type="button" id="open-fabric-btn" aria-controls="fabric-drawer" aria-expanded="false">Fabric Inspector</button>
+          <button type="button" id="open-account-btn" aria-controls="account-drawer" aria-expanded="false">Sign In</button>
         </div>
       </div>
       <p class="subtitle">Server state runs inside a <strong>Fabric Dynamic Worker</strong> with a SQLite facet. UI features run inside <strong>EWA Web Worker plugins</strong> gated by manifests. Customize locally, then click <strong>Promote to Fabric PR</strong> and trial it on a cloned facet.</p>
     </header>
 
-    <div id="slot-header-extra" class="slot-row"></div>
-
-    <div class="workspace-grid">
-      <main id="app-main-slot">
-        <div id="slot-main" class="slot-col"></div>
-      </main>
-      <aside id="app-sidebar-slot">
-        <div id="slot-sidebar" class="slot-col"></div>
-      </aside>
-    </div>
-
-    <section class="trace-strip" aria-label="Capability kernel trace">
-      <div class="trace-head">
-        <strong>Plugin Kernel Trace</strong>
-        <button type="button" id="clear-trace-btn" class="small-btn">Clear</button>
-      </div>
-      <div id="trace-log" class="trace-log"></div>
-    </section>
-
+    <!-- Panels sit right under the buttons that open them. Below the plugin slots they opened
+         off screen on a phone, so the buttons appeared to do nothing. -->
     <section id="customize-drawer" class="drawer" hidden>
       <div class="drawer-head">
         <h2>Customize (EWA Local Plugins)</h2>
@@ -155,6 +138,7 @@
         <h2>Account &amp; Passkeys</h2>
         <button type="button" data-close="account-drawer">Close</button>
       </div>
+      <div id="account-status" class="status-line" aria-live="polite"></div>
 
       <div id="account-signed-out">
         <p id="owner-claim-notice" class="alert-banner" hidden>No owner account exists yet — the first Passkey account created here automatically becomes the Owner.</p>
@@ -221,8 +205,25 @@
           <div id="owner-users-list" class="plugin-list"></div>
         </div>
       </div>
+    </section>
 
-      <div id="account-status" class="status-line" aria-live="polite"></div>
+    <div id="slot-header-extra" class="slot-row"></div>
+
+    <div class="workspace-grid">
+      <main id="app-main-slot">
+        <div id="slot-main" class="slot-col"></div>
+      </main>
+      <aside id="app-sidebar-slot">
+        <div id="slot-sidebar" class="slot-col"></div>
+      </aside>
+    </div>
+
+    <section class="trace-strip" aria-label="Capability kernel trace">
+      <div class="trace-head">
+        <strong>Plugin Kernel Trace</strong>
+        <button type="button" id="clear-trace-btn" class="small-btn">Clear</button>
+      </div>
+      <div id="trace-log" class="trace-log"></div>
     </section>
 
     <section class="gallery-section" aria-labelledby="gallery-heading">

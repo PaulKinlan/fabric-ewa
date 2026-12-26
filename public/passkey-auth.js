@@ -12,6 +12,13 @@ function isValidBase64Url(value) {
   );
 }
 
+// In-app browsers often have no passkey support, and without this check the page would wait forever.
+function unsupportedError() {
+  return window.PublicKeyCredential && navigator.credentials
+    ? null
+    : { ok: false, error: "This browser does not support passkeys. If you opened this page inside another app, open it in Chrome or Safari instead." };
+}
+
 let conditionalAbortController = new AbortController();
 let conditionalRunning = false;
 
@@ -147,6 +154,8 @@ export async function initConditionalLogin({ onSuccess, onError }) {
 }
 
 export async function signInWithPasskey() {
+  const unsupported = unsupportedError();
+  if (unsupported) return unsupported;
   abortConditionalLogin();
   const optRes = await fetch("/_fabric/auth/login/options", { method: "POST" });
   const optData = await optRes.json();
@@ -192,6 +201,8 @@ export async function signInWithPasskey() {
 }
 
 export async function registerAccountWithPasskey({ username, displayName }) {
+  const unsupported = unsupportedError();
+  if (unsupported) return unsupported;
   abortConditionalLogin();
   const optRes = await fetch("/_fabric/auth/register/options", {
     method: "POST",
@@ -243,6 +254,8 @@ export async function registerAccountWithPasskey({ username, displayName }) {
 }
 
 export async function addPasskeyToAccount() {
+  const unsupported = unsupportedError();
+  if (unsupported) return unsupported;
   abortConditionalLogin();
   const optRes = await fetch("/_fabric/auth/credentials/options", { method: "POST" });
   const optData = await optRes.json();

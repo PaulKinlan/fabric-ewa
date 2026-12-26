@@ -339,6 +339,17 @@ const accountDrawer = document.getElementById("account-drawer");
 const customizeStatus = document.getElementById("customize-status");
 const editorEl = document.getElementById("custom-plugin-editor");
 
+// Keep each button's expanded state in step with its panel, however the panel was opened.
+for (const [buttonId, drawer] of [
+  ["open-customize-btn", customizeDrawer],
+  ["open-fabric-btn", fabricDrawer],
+  ["open-account-btn", accountDrawer],
+]) {
+  const button = document.getElementById(buttonId);
+  new MutationObserver(() => button.setAttribute("aria-expanded", String(!drawer.hidden)))
+    .observe(drawer, { attributes: true, attributeFilter: ["hidden"] });
+}
+
 document.getElementById("open-customize-btn").addEventListener("click", () => {
   customizeDrawer.hidden = !customizeDrawer.hidden;
   if (!customizeDrawer.hidden) {
@@ -869,6 +880,7 @@ function openInspectorFor(appId, { tab = "source", file = null, pr = null, sync 
   clearNode(document.getElementById("fabric-editor-links"));
   fabricDrawer.hidden = false;
   customizeDrawer.hidden = true;
+  accountDrawer.hidden = true;
   setFabricTab(tab, { sync: false });
   if (sync) syncUrl({ replace });
   loadFabricSource(file);
