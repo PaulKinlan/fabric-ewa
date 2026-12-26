@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { resolvePasskeyProviderName } from "./aaguid.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "./ewa-demos-seed.ts";
-import { wrapEwaServerPlugin } from "./ewa-server-plugin.ts";
+import { HARNESS_REVISION, wrapEwaServerPlugin } from "./ewa-server-plugin.ts";
 import { generateInboxReply } from "./inbox-agent.ts";
 import {
   createAuthenticationOptions,
@@ -103,6 +103,13 @@ export interface AppSummary {
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
+
+// Hourly limits for the routes that accept writes without sign-in.
+const PUBLIC_WRITE_LIMITS = {
+  items: { perSender: 60, total: 600 },
+  survey: { perSender: 10, total: 200 },
+} as const;
+const MAX_ITEMS = 500;
 const LIVE_WORKER_LIMITS = { cpuMs: 50, subRequests: 10 };
 const UNTRUSTED_WORKER_LIMITS = { cpuMs: 25, subRequests: 5 };
 const LIVE_WALL_TIMEOUT_MS = 4_000;
@@ -313,6 +320,22 @@ export class Boot extends DurableObject<BootEnv> {
     return true;
   }
 
+  // Gate for the two routes anyone can write to. Returns null when the write may go ahead.
+  async checkPublicWrite(kind: "items" | "survey", method: string, senderKey: string): Promise<{ status: number; error: string } | null> {
+    const limit = PUBLIC_WRITE_LIMITS[kind];
+    if (!(await this.checkRateLimit(`write-${kind}`, senderKey, limit.perSender, HOUR_MS, limit.total))) {
+      return { status: 429, error: "Too many changes in the last hour. Try again later." };
+    }
+    if (kind === "items" && method === "POST") {
+      const res = await this.forwardToLiveApp(new Request("https://fabric-app/_health"));
+      const health = (res.ok ? await res.json() : {}) as { itemCount?: number };
+      if (typeof health.itemCount === "number" && health.itemCount >= MAX_ITEMS) {
+        return { status: 409, error: `The list is full (${MAX_ITEMS} items). Delete some first.` };
+      }
+    }
+    return null;
+  }
+
   async listApps(): Promise<AppSummary[]> {
     await this.ensureApp("workbench");
     const wbVer = (await this.getLiveVersion("workbench")).id;
@@ -454,7 +477,7 @@ export class Boot extends DurableObject<BootEnv> {
     limits: { cpuMs: number; subRequests: number } = LIVE_WORKER_LIMITS,
   ) {
     const wrapped = wrapEwaServerPlugin(pluginSource);
-    const worker = this.env.LOADER.get(codeKey, () => ({
+    const worker = this.env.LOADER.get(`${codeKey}:${HARNESS_REVISION}`, () => ({
       compatibilityDate: "2026-12-01",
       compatibilityFlags: ["no_nodejs_compat", "no_nodejs_compat_v2"],
       mainModule: wrapped.mainModule,
@@ -535,7 +558,7 @@ export class Boot extends DurableObject<BootEnv> {
     }
     const facetName = `ewa-srv-${appId}`;
     const kvKey = `srv-key:${appId}`;
-    const nextKey = `v${live.id}:${file.hash.slice(0, 16)}`;
+    const nextKey = `v${live.id}:${file.hash.slice(0, 16)}:${HARNESS_REVISION}`;
     const prevKey = this.ctx.storage.kv.get<string>(kvKey);
     if (prevKey && prevKey !== nextKey) {
       this.facets.abort?.(facetName, new Error("Server plugin version updated"));
@@ -559,7 +582,8 @@ export class Boot extends DurableObject<BootEnv> {
     }
   }
 
-  async getPublicData(appId: string, versionArg: number | "live"): Promise<{ appId: string; version: number; app: unknown; policy: string } | null> {
+  // `includePrivate` adds visitor-submitted records. Callers must check for an owner first.
+  async getPublicData(appId: string, versionArg: number | "live", includePrivate = false): Promise<{ appId: string; version: number; app: unknown; policy: string } | null> {
     if (!(await this.ensureApp(appId))) return null;
     const targetId = versionArg === "live" ? (await this.getLiveVersion(appId)).id : versionArg;
     const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE app_id = ? AND id = ?", appId, targetId);
@@ -579,13 +603,13 @@ export class Boot extends DurableObject<BootEnv> {
     const files = await this.getFileBodies(appId, targetId);
     const serverPlugins = files ? findServerPlugins(files) : [];
     if (serverPlugins.length > 0) {
-      const shareRes = await this.forwardToEwaServerPlugin(appId, serverPlugins[0], new Request("https://fabric-app/_share"));
+      const shareRes = await this.forwardToEwaServerPlugin(appId, serverPlugins[0], new Request(`https://fabric-app/_share${includePrivate ? "?private=1" : ""}`));
       const appData = shareRes.ok ? await shareRes.json() : {};
       return {
         appId,
         version: targetId,
         app: appData,
-        policy: `Exported from ${serverPlugins[0]} running inside a Dynamic Worker SQLite facet (GET /_share).`,
+        policy: `Exported from ${serverPlugins[0]} running inside a Dynamic Worker SQLite facet (GET /_share). ${includePrivate ? "Includes visitor submissions: owner only." : "Visitor submissions are withheld; only their counts are listed."}`,
       };
     }
 

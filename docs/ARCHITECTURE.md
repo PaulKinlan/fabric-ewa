@@ -311,6 +311,8 @@ Live facets keep their name and data when their code changes. A new version has 
 
 `/_fabric/data/:id` returns what the app's `GET /_share` route returns. For a demo with no server code, it lists the plugins.
 
+For the survey, the export holds the survey questions and only a count of the answers. The owner can read the answers at `/demos/survey/_fabric/data/live?private=1`. The rule is in the host's plugin harness, not in the plugin: only collections the host seeded are public. The harness also adds a notice above the form that says who can read the answers. Change `HARNESS_REVISION` when you change the harness, or the running plugin keeps the old one.
+
 ## Rate limits
 
 | Action | Per sender | All senders |
@@ -320,6 +322,10 @@ Live facets keep their name and data when their code changes. A new version has 
 | Server preview | 30 an hour | 250 an hour |
 | Inbox message | 20 a day | 200 a day |
 | Passkey registration | 20 an hour | 200 an hour |
+| Workbench item change | 60 an hour | 600 an hour |
+| Survey answer | 10 an hour | 200 an hour |
+
+The item list also stops accepting new items at 500, and each survey at 1,000 answers.
 
 A sender is an IPv4 address or the first four groups of an IPv6 address.
 
@@ -344,8 +350,7 @@ This means two copies of an app can differ: the seed in Git, and the live versio
 
 - **Workbench plugins can still reach browser storage.** Their workers share the page's origin, so a plugin can read and change IndexedDB, OPFS and Cache Storage, including data saved by the demos. It has no network access to send that data elsewhere, but one with `items:write` could copy it into the public item list. Review the full source before running a plugin: the review card shows only the first 1,200 characters.
 - **Everything trusted shares one origin.** Owner sign-in, all live demos and the preview shell are on the same origin, so merged demo code runs next to the owner's session. A separate origin for app code would be stronger.
-- **Open writes.** `/api/items` and the survey form accept writes from anyone, without a rate limit.
-- **Survey answers are public** through `/_fabric/data/live` for that app.
+- **Open writes.** `/api/items` and the survey form accept writes from anyone, within the rate limits above. Anyone can also change or delete any item.
 - **Incomplete EWA services.** Server plugins can register scheduled jobs and send email, but jobs never run and emails are only stored.
 - **MCP `trial_pr` runs static checks only.** For apps with server code it reports `OWNER_REQUIRED`, even for the owner. The HTTP trial route works.
 - **No moderation.** Pull requests are public immediately, and no route closes or deletes them.

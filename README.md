@@ -76,7 +76,7 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/` & `/demos/<app>/` | `GET` | Public | Live app (workbench + Customize drawer + Fabric Inspector, or EWA demo) |
 | `/app/manifest` | `GET` | Public | Live workbench version, linked plugins with parsed manifests, sample user plugins |
 | `/app/plugins/:name` | `GET` | Public | Serves versioned `client/plugins/<name>` as `text/javascript` |
-| `/api/items` & `/api/items/:id` | `GET/POST/PATCH/DELETE` | Public | Proxied into the live workbench Dynamic Worker SQLite facet |
+| `/api/items` & `/api/items/:id` | `GET/POST/PATCH/DELETE` | Public | Proxied into the live workbench Dynamic Worker SQLite facet. Changes are rate limited |
 | `/demos/survey/answer` | `GET/POST` | Public | Live `runs: "server"` plugin (`collect.js`) executing inside a Dynamic Worker facet |
 | `/demos/<app>/_preview/pr/<id>/shell` | `GET` | Public | Trusted host preview shell with Pattern 1 OPFS shadow storage and powerbox controls |
 | `/demos/<app>/_preview/pr/<id>/` | `GET` | Public | Opaque-origin sandboxed PR preview (`sandbox allow-scripts allow-forms`, no `allow-same-origin`) |
@@ -84,7 +84,7 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric` | `GET` | Public | Negotiated manifest (`text/plain` or `Accept: application/json`) |
 | `/_fabric/versions` | `GET` | Public | Version history metadata |
 | `/_fabric/source/:id` & `/_fabric/source/:id/<path>` | `GET` | Public | SHA-256 file map and `text/plain; nosniff` file contents |
-| `/_fabric/data/:id` | `GET` | Public | Explicit public snapshot from `GET /_share` |
+| `/_fabric/data/:id` | `GET` | Public | Explicit public snapshot from `GET /_share`. Survey answers are withheld; the owner can add `?private=1` to read them |
 | `/_fabric/fork` | `GET` | Public | Fork guide (HTML, `text/markdown`, or `text/plain`) with Deploy to Cloudflare + CLI instructions |
 | `/_fabric/fork.mjs` | `GET` | Public | Zero-dependency Node 20+ fork helper writing a deployable Cloudflare Workers project |
 | `/_fabric/pull-requests` | `GET/POST` | Public | Queue prose or JSON `{ note, base, changes }` PRs (never executed live) |

@@ -463,3 +463,24 @@ test("undoing a version reverses only that version", () => {
 
   assert.equal(revertVersion(v1, v2, res.files).status, 409);
 });
+
+test("security: visitor submissions stay out of the public export, and anonymous writes are limited", () => {
+  const bootSrc = fs.readFileSync(path.join(root, "src/boot.ts"), "utf8");
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+
+  // Only seeded collections are public, so `answers` is withheld by default.
+  const harness = wrapEwaServerPlugin(EWA_DEMOS_SEED.survey["collect.js"]).modules["harness.js"];
+  assert.match(harness, /PUBLIC_COLLECTIONS = new Set\(Object\.keys\(SEED_DATA\)\)/);
+  assert.match(harness, /!includePrivate && !PUBLIC_COLLECTIONS\.has\(r\.collection\)/);
+  assert.match(harness, /result\.html\.replace\("<form", \(\) => FORM_NOTICE/);
+  // A changed harness replaces the running plugin.
+  assert.equal((bootSrc.match(/:\$\{HARNESS_REVISION\}`/g) || []).length, 2);
+
+  // The full export is behind the owner check.
+  const dataRoute = workerSrc.slice(workerSrc.indexOf("const dataMatch"), workerSrc.indexOf('if (subPath === "/pull-requests")'));
+  assert.ok(dataRoute.indexOf("if (!owner.ok)") > 0);
+  assert.ok(dataRoute.indexOf("if (!owner.ok)") < dataRoute.indexOf("getPublicData(appId, vArg, true)"));
+
+  assert.match(workerSrc, /checkPublicWrite\("items", method, senderPrefix\(request\)\)/);
+  assert.match(workerSrc, /checkPublicWrite\("survey", method, senderPrefix\(request\)\)/);
+});
