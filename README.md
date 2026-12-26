@@ -96,14 +96,20 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric/open-pull-requests` | `GET` | Public | Open pull requests across every app, without their contents |
 | `/_fabric/inbox` | `GET` | Owner | Lists inbox conversations across every app |
 | `/_fabric/inbox` & `/_fabric/inbox/:conversation` | `POST/GET` | Public | Grounded plain-text Q&A thread (Workers AI backed by live files) |
+| `/_fabric/inbox/:conversation/reply` | `POST` | Owner | Adds a plain-text reply from the owner. There is no automatic reply to it |
+| `/_fabric/admin` | `GET` | Cloudflare Access | Signs the owner in and returns to the workbench. `404` until Access is set up |
+| `/_fabric/admin/mcp` | `POST` | Cloudflare Access service token | The MCP tools below, for the owner's agents |
 | `/_fabric/auth/*` | `GET/POST/PUT/DELETE` | Public / Session / Owner | Passkey registration/sign-in, profile, passkey management, and user role administration |
 | `/_fabric/source` | `POST` | Owner | Trial-run and publish a new version immediately |
 | `/_fabric/undo` | `POST` | Owner | Reverses one published version on top of current head, keeping later versions. Returns `409` if a later version changed the same files |
-| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `moderate_pr`, `publish`, `undo`) |
+| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `moderate_pr`, `publish`, `undo`, `list_prs`, `read_pr`, `read_inbox`, `reply`). Every tool takes an optional `app` |
 
 ## Authentication & owner model
 
-- **WebAuthn Passkeys (`@simplewebauthn/server`):** Users can create accounts and sign in with passkeys under `/_fabric/auth/*`. When no owner account exists and `ADMIN_TOKEN` is unset, the first registered passkey claims the `owner` role. Owners can manage user roles (`member` / `owner`).
+- **Cloudflare Access:** The owner signs in at `/_fabric/admin` and uses the same account as with a passkey. Agents use `/_fabric/admin/mcp` with a [service token](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/), sent as the headers `CF-Access-Client-Id` and `CF-Access-Client-Secret`, and act as "@owner's agent". They can merge, publish and undo, as the owner can. To set it up:
+  1. In Zero Trust, add a self-hosted application for your hostname with the path `_fabric/admin`, an Allow policy for your email address, and a Service Auth policy for the agents' token.
+  2. Set the Worker secrets `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` (the application's Audience tag). Keep them out of `wrangler.jsonc`, or a fork would trust your application.
+- **WebAuthn Passkeys (`@simplewebauthn/server`):** Users can create accounts and sign in with passkeys under `/_fabric/auth/*`. When no owner account exists and neither `ADMIN_TOKEN` nor Access is set, the first registered passkey claims the `owner` role. Owners can manage user roles (`member` / `owner`).
 - **`ADMIN_TOKEN` Bearer fallback:** For headless scripts or CI, set:
   ```sh
   npx wrangler secret put ADMIN_TOKEN
