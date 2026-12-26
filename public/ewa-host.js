@@ -450,6 +450,7 @@ function renderAuthState() {
 }
 
 async function refreshAuthStatus() {
+  const wasAuthorized = state.auth.authorized;
   try {
     const res = await fetch("/_fabric/auth/status");
     if (res.ok) {
@@ -459,6 +460,8 @@ async function refreshAuthStatus() {
     state.auth = { configured: false, authorized: false, mode: "locked", author: "", user: null, hasOwner: true };
   }
   renderAuthState();
+  // The owner sees hidden pull requests and extra buttons, so the list depends on who is signed in.
+  if (state.inspectApp && state.auth.authorized !== wasAuthorized) await loadFabricPrs();
 }
 
 function formatDate(ts) {
@@ -979,11 +982,12 @@ document.getElementById("fabric-submit-pr-btn").addEventListener("click", async 
 
 async function loadFabricPrs() {
   const listEl = document.getElementById("fabric-pr-list");
-  clearNode(listEl);
   const base = fabricBaseFor(state.inspectApp);
   const res = await fetch(`${base}/pull-requests`);
   const data = await res.json();
   const prs = data.pullRequests || [];
+  // Cleared after the fetch, so two overlapping loads cannot both add their cards.
+  clearNode(listEl);
   if (prs.length === 0) {
     listEl.appendChild(el("p", { className: "muted-text", textContent: `No pull requests yet for "${state.inspectApp}".` }));
     return;
@@ -1006,7 +1010,7 @@ async function loadFabricPrs() {
       postHeight();
     });
     const actionRow = [];
-    if (pr.changes && state.inspectApp !== "workbench") {
+    if (pr.changes && !pr.hidden && state.inspectApp !== "workbench") {
       actionRow.push(
         el("a", {
           href: `/demos/${state.inspectApp}/_preview/pr/${pr.id}/shell`,
@@ -1028,7 +1032,7 @@ async function loadFabricPrs() {
         );
       }
     }
-    if (pr.changes) actionRow.push(trialBtn);
+    if (pr.changes && !pr.hidden) actionRow.push(trialBtn);
     const prLinkBtn = el("button", { type: "button", className: "small-btn", textContent: "Copy link" });
     prLinkBtn.addEventListener("click", () => {
       state.focusedPr = pr.id;
@@ -1041,7 +1045,7 @@ async function loadFabricPrs() {
     });
     actionRow.push(prLinkBtn);
 
-    if (pr.changes && pr.status !== "merged") {
+    if (pr.changes && pr.status === "open" && !pr.hidden) {
       const mergeBtn = el("button", { type: "button", textContent: "Owner Merge" });
       mergeBtn.addEventListener("click", async () => {
         if (!state.auth.authorized) {
@@ -1072,13 +1076,34 @@ async function loadFabricPrs() {
       actionRow.push(mergeBtn);
     }
 
+    if (state.auth.authorized) {
+      const actions = [pr.hidden ? ["unhide", "Unhide"] : ["hide", "Hide"]];
+      if (pr.status !== "merged") actions.unshift(pr.status === "closed" ? ["reopen", "Reopen"] : ["close", "Close"]);
+      for (const [action, label] of actions) {
+        const btn = el("button", { type: "button", className: "small-btn", textContent: label });
+        btn.setAttribute("aria-label", `${label} pull request #${pr.id}`);
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          const res = await fetch(`${base}/pull-requests/${pr.id}/${action}`, { method: "POST" });
+          const data = await res.json();
+          logTrace(`${state.inspectApp} ${action} PR #${pr.id}: ok=${res.ok}`, res.ok ? "ok" : "deny");
+          if (res.ok) return loadFabricPrs();
+          btn.disabled = false;
+          trialBox.hidden = false;
+          trialBox.textContent = data.error ?? `Request failed (${res.status}).`;
+          if (res.status === 403) await refreshAuthStatus();
+        });
+        actionRow.push(btn);
+      }
+    }
+
     const isFocused = state.focusedPr === pr.id;
     const card = el("div", { className: isFocused ? "queue-item is-focused" : "queue-item", "data-pr-id": String(pr.id) }, [
       el("div", { className: "plugin-row-top" }, [
         el("strong", { textContent: `#${pr.id} · ${pr.note}` }),
         el("div", { className: "app-card-links" }, actionRow),
       ]),
-      el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}${pr.author ? ` · by ${pr.author}` : " · anonymous"}` }),
+      el("p", { className: "muted-text", textContent: `${pr.kind} · base v${pr.base} · ${pr.status}${pr.hidden ? " · hidden from the public" : ""}${pr.author ? ` · by ${pr.author}` : " · anonymous"}` }),
       pr.previewDiff ? el("pre", {}, [el("code", { textContent: pr.previewDiff })]) : null,
       trialBox,
     ]);

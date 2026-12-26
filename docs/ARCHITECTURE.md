@@ -98,6 +98,7 @@ flowchart TD
   Check -->|"does not apply"| R1["409"]
   Check --> Open["Pull request is open"]
   Open -.->|"optional"| Trial["Trial or preview"]
+  Open <-->|"owner closes<br/>or reopens"| Closed["Closed"]
   Open -->|"owner merges"| Merge["Apply to the live version"]
   Merge -->|"would overwrite<br/>newer content"| R3["409"]
   Owner["Owner"] -->|"publish"| Pre
@@ -115,6 +116,7 @@ flowchart TD
 - **Merge** applies changes to the live version. The base version is used to find conflicts. An exact `old`/`new` patch must still match exactly once. A whole-file write or a delete is refused if that file has changed since the base version.
 - **Publish** (`POST /_fabric/source`, or the MCP `publish` tool) must name the current live version as its base, or it returns `409`. Over HTTP, leaving out the base means the current live version.
 - **Undo** reverses the files changed by one version and keeps later changes to other files. The result is a new version. Version 1 cannot be undone (`400`).
+- **Close and hide** are for the owner, can be reversed, and delete nothing. A closed pull request stays public but cannot be merged until it is reopened. A hidden one is left out of the public list, and its previews and trials return `404` for everyone, including the owner. Only the owner sees it in the list. It cannot be merged until it is unhidden. Its submitter can still check its status with the private status link.
 - **Prose-only pull requests** can be stored and read, but not trialled or merged.
 
 ### Pre-publish checks and trials
@@ -277,6 +279,7 @@ erDiagram
     int base
     text changes_json
     text status
+    int hidden
     text last_trial_json
     int merged_version
   }
@@ -353,7 +356,7 @@ This means two copies of an app can differ: the seed in Git, and the live versio
 - **Open writes.** `/api/items` and the survey form accept writes from anyone, within the rate limits above. Anyone can also change or delete any item.
 - **Incomplete EWA services.** Server plugins can register scheduled jobs and send email, but jobs never run and emails are only stored.
 - **MCP `trial_pr` runs static checks only.** For apps with server code it reports `OWNER_REQUIRED`, even for the owner. The HTTP trial route works.
-- **No moderation.** Pull requests are public immediately, and no route closes or deletes them.
+- **Moderation is after the fact.** Pull requests are public as soon as they are sent. The owner can then close or hide them, but not delete them. Hiding a merged pull request does not change the version history, which contains the first line of its description.
 - **Data exports are not versioned.** `/_fabric/data/1` returns current data.
 
 [ROADMAP-OPTION-C.md](ROADMAP-OPTION-C.md) describes a possible next step: using Boot as the source of app files inside the main ExtensibleWebApps runtime.

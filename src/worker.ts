@@ -10,7 +10,7 @@ import {
   SESSION_COOKIE_NAME,
   verifyOwnerSessionCookieValue,
 } from "./auth.ts";
-import { Boot, type BootEnv, isValidAppId, type PublicUser } from "./boot.ts";
+import { Boot, type BootEnv, isValidAppId, type PublicUser, type PullRequestAction } from "./boot.ts";
 import { resolveRpConfig } from "./passkeys.ts";
 import { previewFileHeaders, secureServerPreviewResponse, serverPreviewRequestHeaders } from "./preview-headers.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
@@ -945,7 +945,8 @@ async function handleFabricRoute(
 
   if (subPath === "/pull-requests") {
     if (method === "GET") {
-      return jsonRes({ app: appId, pullRequests: await boot.listPullRequests(appId) });
+      const viewer = await resolveAuthContext(request, env, boot);
+      return jsonRes({ app: appId, pullRequests: await boot.listPullRequests(appId, viewer.ok) });
     }
     if (method === "POST") {
       const raw = await readTextCapped(request.body, MAX_PR_BYTES);
@@ -1023,6 +1024,14 @@ async function handleFabricRoute(
     const owner = await resolveAuthContext(request, env, boot);
     if (!owner.ok) return jsonRes({ error: "Owner authentication required to merge PRs. Sign in with an owner Passkey account (or send Bearer ADMIN_TOKEN)." }, 403);
     const res = await boot.mergePullRequest(appId, Number(mergeMatch[1]), owner.author);
+    return jsonRes(res, res.status);
+  }
+
+  const moderateMatch = subPath.match(/^\/pull-requests\/(\d+)\/(close|reopen|hide|unhide)$/);
+  if (moderateMatch && method === "POST") {
+    const owner = await resolveAuthContext(request, env, boot);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to close or hide PRs. Sign in with an owner Passkey account (or send Bearer ADMIN_TOKEN)." }, 403);
+    const res = await boot.moderatePullRequest(appId, Number(moderateMatch[1]), moderateMatch[2] as PullRequestAction);
     return jsonRes(res, res.status);
   }
 
