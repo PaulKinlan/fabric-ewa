@@ -355,7 +355,6 @@ This means two copies of an app can differ: the seed in Git, and the live versio
 - **Everything trusted shares one origin.** Owner sign-in, all live demos and the preview shell are on the same origin, so merged demo code runs next to the owner's session. A separate origin for app code would be stronger.
 - **Open writes.** `/api/items` and the survey form accept writes from anyone, within the rate limits above. Anyone can also change or delete any item.
 - **Incomplete EWA services.** Server plugins can register scheduled jobs and send email, but jobs never run and emails are only stored.
-- **MCP `trial_pr` runs static checks only.** For apps with server code it reports `OWNER_REQUIRED`, even for the owner. The HTTP trial route works.
 - **Moderation is after the fact.** Pull requests are public as soon as they are sent. The owner can then close or hide them, but not delete them. Hiding a merged pull request does not change the version history, which contains the first line of its description.
 - **Data exports are not versioned.** `/_fabric/data/1` returns current data.
 

@@ -701,7 +701,10 @@ export class Boot extends DurableObject<BootEnv> {
       }
 
       try {
-        const hash = await sha256Hex(candidateFiles["server/app.js"] ?? "");
+        // Hash every server module. Hashing app.js alone could reuse a cached worker from an earlier
+        // attempt at the same version, and pass changes to another module without running them.
+        const serverFiles = Object.entries(candidateFiles).filter(([p]) => p.startsWith("server/")).sort(([a], [b]) => a.localeCompare(b));
+        const hash = await sha256Hex(JSON.stringify(serverFiles));
         const AppClass = this.loadWorkbenchAppClass(
           `fabric-ewa:trial:wb:${label}:${hash.slice(0, 16)}`,
           candidateFiles,
@@ -1308,6 +1311,7 @@ export class Boot extends DurableObject<BootEnv> {
     return rows.length > 0 ? rows : null;
   }
 
+  // Callers must check for an owner first: these tools publish, moderate and run server code.
   async handleMcp(appId: string, body: { id?: unknown; method?: string; params?: Record<string, unknown> }, author: string): Promise<unknown> {
     await this.ensureApp(appId);
     const reply = (payload: Record<string, unknown>) => ({ jsonrpc: "2.0", id: body.id ?? null, ...payload });
@@ -1338,7 +1342,7 @@ export class Boot extends DurableObject<BootEnv> {
             },
             {
               name: "trial_pr",
-              description: "Trial a queued pull request on a cloned Dynamic Worker facet (plus static plugin checks).",
+              description: "Trial a queued pull request: static plugin checks, and its server code in an isolated Dynamic Worker with fresh storage, no live data and no network.",
               inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
             },
             {
@@ -1397,7 +1401,7 @@ export class Boot extends DurableObject<BootEnv> {
         return textResult({ appId, version: live.id, files: out });
       }
       if (name === "trial_pr") {
-        const res = await this.trialPullRequest(appId, Number(args.id), "owner-mcp");
+        const res = await this.trialPullRequest(appId, Number(args.id), "owner-mcp", true);
         return textResult(res, !res.ok);
       }
       if (name === "merge_pr") {
