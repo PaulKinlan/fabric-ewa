@@ -154,6 +154,78 @@ export function applyChanges(baseFiles: Record<string, string>, rawChanges: unkn
   };
 }
 
+/**
+ * Applies pull request changes to the live files when the live version may have moved on from
+ * the version the pull request was written against.
+ *
+ * An exact `old`/`new` patch is safe on newer content, because applyChanges() rejects it when
+ * the text it replaces has gone. A whole-file write or a delete has no such check, so it is
+ * only allowed when the file has not changed since the base version.
+ */
+export function applyChangesToLive(
+  baseFiles: Record<string, string>,
+  liveFiles: Record<string, string>,
+  rawChanges: unknown,
+): ApplyChangesResult {
+  if (Array.isArray(rawChanges)) {
+    const conflicts = new Set<string>();
+    for (const item of rawChanges) {
+      if (!item || typeof item !== "object") continue;
+      const op = item as Record<string, unknown>;
+      const safePath = typeof op.path === "string" ? sanitizeRepoPath(op.path) : null;
+      if (!safePath || (op.new !== null && op.old !== undefined)) continue;
+      if (liveFiles[safePath] !== baseFiles[safePath]) conflicts.add(safePath);
+    }
+    if (conflicts.size > 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Changed since the pull request's base version: ${[...conflicts].join(", ")}. Merging would discard the newer content. Resubmit against the live version.`,
+      };
+    }
+  }
+  return applyChanges(liveFiles, rawChanges);
+}
+
+export type RevertResult =
+  | { ok: true; files: Record<string, string> }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Reverses what one version changed (`before` to `after`) and keeps every later change to other
+ * files. Refuses when a later version also changed one of the same files.
+ */
+export function revertVersion(
+  before: Record<string, string>,
+  after: Record<string, string>,
+  live: Record<string, string>,
+): RevertResult {
+  const files = { ...live };
+  const conflicts: string[] = [];
+  let reverted = 0;
+  for (const filePath of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (before[filePath] === after[filePath] || live[filePath] === before[filePath]) continue;
+    if (live[filePath] !== after[filePath]) {
+      conflicts.push(filePath);
+      continue;
+    }
+    if (before[filePath] === undefined) delete files[filePath];
+    else files[filePath] = before[filePath];
+    reverted++;
+  }
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Changed again by a later version: ${conflicts.join(", ")}. Undo the later version first, or publish a new version by hand.`,
+    };
+  }
+  if (reverted === 0) {
+    return { ok: false, status: 409, error: "Nothing to undo: the live version no longer contains these changes." };
+  }
+  return { ok: true, files };
+}
+
 // Extracts balanced `{ ... }` starting at `openIdx` ignoring strings and comments.
 function extractBalancedObject(source: string, openIdx: number): string | null {
   let depth = 0;
