@@ -978,6 +978,16 @@ export class Boot extends DurableObject<BootEnv> {
     ).map((r) => ({ id: r.id, appId: r.app_id, note: r.note, author: r.author ?? null, at: r.at }));
   }
 
+  // Signs preview links. Kept in this object's storage and never returned by a public route.
+  async getPreviewSecret(): Promise<string> {
+    let secret = this.ctx.storage.kv.get<string>("preview-secret");
+    if (!secret) {
+      secret = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+      this.ctx.storage.kv.put("preview-secret", secret);
+    }
+    return secret;
+  }
+
   // Owner moderation. Every action can be reversed and no row is deleted. Callers must check for
   // an owner first.
   async moderatePullRequest(

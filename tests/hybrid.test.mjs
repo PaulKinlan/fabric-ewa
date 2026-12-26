@@ -11,6 +11,8 @@ import {
   OWNER_COOKIE_NAME,
   parseCookie,
   verifyOwnerSessionCookieValue,
+  createPreviewToken,
+  verifyPreviewToken,
 } from "../src/auth.ts";
 import {
   createAuthenticationOptions,
@@ -534,4 +536,28 @@ test("inbox: only the owner can list conversations across apps", () => {
   assert.ok(start > 0);
   assert.ok(route.indexOf("if (!owner.ok)") > 0);
   assert.ok(route.indexOf("if (!owner.ok)") < route.indexOf("boot.listInboxThreads("));
+});
+
+test("preview token opens one pull request in one app, for one hour", async () => {
+  const now = 1_700_000_000_000;
+  const token = await createPreviewToken("secret", "beats", 7, now);
+  assert.equal(await verifyPreviewToken("secret", token, "beats", 7, now + 3_599_000), true);
+  assert.equal(await verifyPreviewToken("secret", token, "beats", 7, now + 3_600_000), false);
+  assert.equal(await verifyPreviewToken("secret", token, "beats", 8, now), false);
+  assert.equal(await verifyPreviewToken("secret", token, "notes", 7, now), false);
+  assert.equal(await verifyPreviewToken("other", token, "beats", 7, now), false);
+  assert.equal(await verifyPreviewToken("", token, "beats", 7, now), false);
+  // Moving the expiry without the secret breaks the signature.
+  assert.equal(await verifyPreviewToken("secret", token.replace(/^\d+/, String(now + 9e9)), "beats", 7, now), false);
+  assert.equal(await verifyPreviewToken("secret", "", "beats", 7, now), false);
+});
+
+test("client previews check for the owner before reading the pull request", () => {
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+  const shell = workerSrc.slice(workerSrc.indexOf("// 7b2."), workerSrc.indexOf("// 7c."));
+  assert.ok(shell.indexOf("if (!owner.ok)") > 0);
+  assert.ok(shell.indexOf("if (!owner.ok)") < shell.indexOf("boot.getPullRequestFiles("));
+  const files = workerSrc.slice(workerSrc.indexOf("// 7c."), workerSrc.indexOf("// 8. Live versioned"));
+  assert.ok(files.indexOf("if (!allowed)") > 0);
+  assert.ok(files.indexOf("if (!allowed)") < files.indexOf("boot.getPullRequestFiles("));
 });

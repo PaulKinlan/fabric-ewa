@@ -986,6 +986,9 @@ document.getElementById("fabric-submit-pr-btn").addEventListener("click", async 
   if (data.previewUrl) {
     linksEl.appendChild(el("a", { href: data.previewUrl, target: "_blank", rel: "noopener", className: "preview-link", textContent: `Open Live Preview (PR #${data.id}) ↗` }));
   }
+  if (data.previewNote) {
+    linksEl.appendChild(el("span", { className: "muted-text", textContent: data.previewNote }));
+  }
   if (data.serverPreviewUrl) {
     linksEl.appendChild(el("a", { href: data.serverPreviewUrl, target: "_blank", rel: "noopener", className: "preview-link", textContent: "Preview Survey Route ↗" }));
   }
@@ -1023,7 +1026,10 @@ async function loadFabricPrs() {
       postHeight();
     });
     const actionRow = [];
-    if (pr.changes && !pr.hidden && state.inspectApp !== "workbench") {
+    const hasPreview = pr.changes && !pr.hidden && state.inspectApp !== "workbench";
+    if (hasPreview && !state.auth.authorized) {
+      actionRow.push(el("span", { className: "muted-text", textContent: "Only the site owner can open the preview." }));
+    } else if (hasPreview) {
       actionRow.push(
         el("a", {
           href: `/demos/${state.inspectApp}/_preview/pr/${pr.id}/shell`,

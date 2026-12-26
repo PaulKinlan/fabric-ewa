@@ -81,7 +81,7 @@ flowchart LR
   Path -->|"/api/items"| WB["Workbench server code<br/>in a facet"]
   Path -->|"/_fabric/* or<br/>/demos/APP/_fabric/*"| Fab["handleFabricRoute()<br/>for that app"]
   Path -->|"/demos/survey/answer"| Srv["Survey server plugin<br/>in a facet"]
-  Path -->|"/demos/APP/_preview/pr/ID/"| Prev["Files from the pull request,<br/>sandboxed"]
+  Path -->|"/demos/APP/_preview/pr/ID/"| Prev["Files from the pull request,<br/>owner only, sandboxed"]
   Path -->|"/demos/APP/*"| Live["Files from the live version"]
   Path -->|"anything else"| Static["Static assets"]
 ```
@@ -157,8 +157,9 @@ flowchart TD
 
 ### Client code in a pull request
 
-Anyone can open these previews, so the browser has to contain the code.
+Only the owner can open these previews. The code has not been reviewed and runs in the owner's browser, so the browser also has to contain it.
 
+- **The owner check is in the shell.** The preview shell needs an owner session. A sandboxed frame sends no cookies for its own files, so the shell puts a signed token in the frame's path. It lasts one hour, works for one pull request, and is refused when the address is opened as a page.
 - **Every preview file is sandboxed.** [src/preview-headers.ts](../src/preview-headers.ts) adds `Content-Security-Policy: sandbox allow-scripts allow-forms` to each response, not only to `app.html`. The document gets an opaque origin, with no access to cookies, sessions or live storage.
 - **Storage goes through the shell.** The page at `.../shell` is trusted and runs on the main origin. It gives the iframe one message port, which can only read and write a separate draft directory. Limits are 512 KiB a file and 4 MiB a draft.
 - **Only a person can move data.** Copying live files into the draft, and promoting the draft to live, are buttons in the shell with a confirmation. The iframe cannot trigger them.
