@@ -59,6 +59,7 @@ App code is data to the control layer. Publishing a version adds rows to Boot; i
 | File | Responsibility |
 | --- | --- |
 | [src/worker.ts](../src/worker.ts) | Routing, sign-in checks, response headers, fork pages and script |
+| [src/access.ts](../src/access.ts) | Checks who Cloudflare Access signed in |
 | [src/boot.ts](../src/boot.ts) | The Boot Durable Object: schema, versions, trials, facets, inbox, MCP tools and accounts |
 | [src/protocol.ts](../src/protocol.ts) | Functions with no I/O: hashing, path checks, applying changes and parsing plugin manifests |
 | [src/preview-headers.ts](../src/preview-headers.ts) | Security headers for pull request previews |
@@ -245,7 +246,9 @@ flowchart TD
   L -->|"No"| No3["403"]
 ```
 
-- **The first passkey becomes the owner** when `ADMIN_TOKEN` is not set and no owner exists. Register your own passkey straight after deploying a new copy, before someone else does.
+- **Cloudflare Access is a second way in.** Access covers `/_fabric/admin` only, so the workbench stays public. [src/access.ts](../src/access.ts) checks the signed token, then the owner gets the same session as with a passkey. It belongs to the first owner account, which is created if there is none.
+- **Agents use a service token** at `/_fabric/admin/mcp`. They have every MCP tool, including merge, publish and undo, and their versions are recorded as "@owner's agent". Requests with an `Origin` header are refused, so no web page can call it. fabric-protocol-lab has [steps for sharing one sign-in and one agent key between sites](https://github.com/PaulKinlan/fabric-protocol-lab/blob/main/docs/ARCHITECTURE.md#use-the-same-sign-in-on-another-site).
+- **The first passkey becomes the owner** when neither `ADMIN_TOKEN` nor Access is set and no owner exists. Register your own passkey straight after deploying a new copy, before someone else does.
 - **Cookies** are `HttpOnly` and `SameSite=Strict`. Passkey sessions last seven days and are stored in Boot.
 - **A member session takes priority over a bearer token** when a request carries both.
 

@@ -13,13 +13,15 @@ import {
   verifyPreviewToken,
 } from "./auth.ts";
 import { Boot, type BootEnv, isValidAppId, type PublicUser, type PullRequestAction } from "./boot.ts";
+import { identify, isAccessConfigured, type AccessConfig } from "./access.ts";
 import { resolveRpConfig } from "./passkeys.ts";
 import { previewFileHeaders, secureServerPreviewResponse, serverPreviewRequestHeaders } from "./preview-headers.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
 
 export { Boot };
 
-export interface Env extends BootEnv {
+// The Access settings turn on Cloudflare sign-in at /_fabric/admin.
+export interface Env extends BootEnv, AccessConfig {
   BOOT: DurableObjectNamespace<Boot>;
   ASSETS: Fetcher;
 }
@@ -647,6 +649,34 @@ async function handleFabricRoute(
     return textRes(help, 200, { Vary: "Accept", ...cors });
   }
 
+  // Cloudflare Access covers this path. The owner gets the same session as with a passkey, because
+  // Access does not cover the workbench itself. The owner's agent gets the MCP tools.
+  if (appId === "workbench" && (subPath === "/admin" || subPath.startsWith("/admin/"))) {
+    if (!isAccessConfigured(env)) return jsonRes({ error: "Not found" }, 404);
+    const who = await identify(request, env);
+    if (!who) return jsonRes({ error: "This address needs the owner's Cloudflare Access sign-in, and this request came without a valid one." }, 403);
+    if (subPath === "/admin/mcp") {
+      // Signed-in browsers use the workbench, so a page can never call this.
+      if (who.role !== "owner-agent" || request.headers.has("origin")) return jsonRes({ error: "Only the owner's agents can use this." }, 403);
+      if (method !== "POST") return jsonRes({ error: "POST JSON-RPC here." }, 405, { Allow: "POST" });
+      const payload = await readJsonCapped(request, MAX_PR_BYTES);
+      if (!payload) return jsonRes({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Send one JSON-RPC request, up to 256 KB." } }, 400);
+      if (payload.id === undefined) return new Response(null, { status: 202, headers: BASE_HEADERS });
+      return jsonRes(await boot.handleMcp(appId, payload, await boot.getAccessAgentAuthor(), who.role));
+    }
+    if (subPath !== "/admin" || method !== "GET") return jsonRes({ error: "Not found" }, 404);
+    if (who.role !== "owner") return jsonRes({ error: "Agents use /_fabric/admin/mcp." }, 403);
+    return new Response(null, {
+      status: 303,
+      headers: {
+        ...BASE_HEADERS,
+        "Cache-Control": "no-store",
+        "Location": "/?drawer=account",
+        "Set-Cookie": formatCookie(SESSION_COOKIE_NAME, await boot.startAccessOwnerSession(), url.protocol === "https:", 7 * 86400),
+      },
+    });
+  }
+
   // Passkey & account auth endpoints (workbench root only)
   if (appId === "workbench" && subPath.startsWith("/auth/")) {
     const rp = resolveRpConfig(request.url, env.WEBAUTHN_RP_ID);
@@ -671,6 +701,7 @@ async function handleFabricRoute(
         userCount: auth.userCount,
         rpId: rp.rpId,
         tokenConfigured: Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0),
+        cloudflareSignIn: isAccessConfigured(env),
       });
     }
 
@@ -701,7 +732,7 @@ async function handleFabricRoute(
         challengeId,
         response: body,
         userAgent: request.headers.get("user-agent"),
-        adminTokenSet: Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0),
+        adminTokenSet: Boolean(env.ADMIN_TOKEN && env.ADMIN_TOKEN.length > 0) || isAccessConfigured(env),
       });
       const headers = new Headers({
         "Content-Type": "application/json; charset=utf-8",
@@ -1127,6 +1158,16 @@ async function handleFabricRoute(
         "X-Fabric-Conversation": conversation,
       });
     }
+  }
+
+  const replyMatch = subPath.match(/^\/inbox\/([a-f0-9]{16,64})\/reply$/);
+  if (replyMatch && method === "POST") {
+    const owner = await resolveAuthContext(request, env, boot);
+    if (!owner.ok) return jsonRes({ error: "Owner authentication required to reply as the owner." }, 403);
+    const raw = await readTextCapped(request.body, MAX_INBOX_BYTES);
+    if (raw === null) return jsonRes({ error: "Reply exceeds 20 KB." }, 413);
+    const res = await boot.addOwnerReply(appId, replyMatch[1], raw, "owner");
+    return jsonRes(res, res.status);
   }
 
   if (subPath === "/source" && method === "POST") {

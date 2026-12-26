@@ -106,11 +106,20 @@ button {
   color: var(--accent);
 }
 
-button.primary {
+button.primary,
+a.button.primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
   font-weight: 600;
+}
+
+a.button.primary {
+  display: inline-block;
+  padding: 8px 14px;
+  border-radius: 6px;
+  text-align: center;
+  text-decoration: none;
 }
 
 button.small-btn,

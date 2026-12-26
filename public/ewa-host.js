@@ -451,11 +451,12 @@ function renderAuthState() {
     accountSignedOut.hidden = false;
     accountSignedIn.hidden = true;
     ownerUsersCard.hidden = true;
-    ownerClaimNotice.hidden = Boolean(hasOwner || state.auth.tokenConfigured);
+    ownerClaimNotice.hidden = Boolean(hasOwner || state.auth.tokenConfigured || state.auth.cloudflareSignIn);
+    document.getElementById("cloudflare-sign-in").hidden = !state.auth.cloudflareSignIn;
     if (authorized && mode === "local") ownerAuthBadge.textContent = "Owner: local dev (no passkey yet)";
     else if (authorized) ownerAuthBadge.textContent = "Owner: authorized";
-    else if (!hasOwner && !state.auth.tokenConfigured) ownerAuthBadge.textContent = "No owner yet — register first passkey";
-    else ownerAuthBadge.textContent = "Sign in with Passkey to merge";
+    else if (!hasOwner && !state.auth.tokenConfigured && !state.auth.cloudflareSignIn) ownerAuthBadge.textContent = "No owner yet — register first passkey";
+    else ownerAuthBadge.textContent = "Sign in to merge";
   }
   postHeight();
 }
@@ -1144,6 +1145,18 @@ async function loadFabricData() {
 }
 
 let inboxConv = null;
+// True when the owner opened someone's conversation from the list, so they answer it as the owner.
+let inboxAsOwner = false;
+
+function setInboxAsOwner(asOwner) {
+  inboxAsOwner = asOwner;
+  document.getElementById("fabric-inbox-send").textContent = asOwner ? "Reply as owner" : "Send";
+  document.getElementById("fabric-inbox-input").placeholder = asOwner
+    ? "Your reply to the sender…"
+    : "Ask about plugins, facets, trials, or source files…";
+}
+
+const INBOX_AUTHOR = { them: "Visitor", owner: "Site owner", "owner-agent": "Site owner's agent" };
 
 function appTitle(appId) {
   return state.apps.find((a) => a.id === appId)?.title ?? appId;
@@ -1178,6 +1191,7 @@ async function loadOtherPrs() {
 
 function startNewConversation() {
   inboxConv = null;
+  setInboxAsOwner(false);
   clearNode(document.getElementById("fabric-inbox-log"));
   document.getElementById("fabric-inbox-heading").textContent = `New conversation with ${appTitle(state.inspectApp)}`;
 }
@@ -1188,12 +1202,13 @@ async function openInboxThread(appId, conversation) {
   const { messages } = await res.json();
   if (state.inspectApp !== appId) openInspectorFor(appId, { tab: "inbox", sync: true });
   inboxConv = conversation;
+  setInboxAsOwner(state.auth.authorized);
   const heading = document.getElementById("fabric-inbox-heading");
   heading.textContent = `Conversation with ${appTitle(appId)}`;
   const log = document.getElementById("fabric-inbox-log");
   clearNode(log);
   for (const m of messages) {
-    const who = m.author === "them" ? "Visitor" : "Automatic reply";
+    const who = INBOX_AUTHOR[m.author] ?? "Automatic reply";
     log.appendChild(el("div", { className: "msg", textContent: `${who}, ${formatDate(m.at)}\n${m.body}` }));
   }
   heading.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1204,9 +1219,12 @@ async function loadInboxThreads() {
   const isOwner = state.auth.authorized;
   document.getElementById("fabric-inbox-owner").hidden = !isOwner;
   document.getElementById("fabric-inbox-note").textContent = isOwner
-    ? "Messages sent here get an automatic reply, and anything you send joins the conversation as a visitor."
+    ? "Open a conversation to reply as the owner. A new conversation is sent as a visitor and gets an automatic reply."
     : "Messages get an automatic reply. The site owner can read them.";
-  if (!isOwner) return;
+  if (!isOwner) {
+    setInboxAsOwner(false);
+    return;
+  }
   const listEl = document.getElementById("fabric-inbox-threads");
   const res = await fetch("/_fabric/inbox");
   const threads = res.ok ? (await res.json()).conversations || [] : null;
@@ -1236,8 +1254,20 @@ document.getElementById("fabric-inbox-form").addEventListener("submit", async (e
   const input = document.getElementById("fabric-inbox-input");
   const q = input.value.trim();
   if (!q) return;
-  input.value = "";
   const log = document.getElementById("fabric-inbox-log");
+  if (inboxAsOwner && inboxConv) {
+    const res = await fetch(`${fabricBaseFor(state.inspectApp)}/inbox/${inboxConv}/reply`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: q,
+    });
+    if (res.ok) input.value = "";
+    const text = res.ok ? `Site owner, ${formatDate(Date.now())}\n${q}` : (await res.json().catch(() => ({}))).error || "Could not send the reply.";
+    log.appendChild(el("div", { className: "msg", textContent: text }));
+    postHeight();
+    return;
+  }
+  input.value = "";
   log.appendChild(el("div", { className: "msg", textContent: `You: ${q}` }));
   const base = fabricBaseFor(state.inspectApp);
   const url = inboxConv ? `${base}/inbox/${inboxConv}` : `${base}/inbox`;

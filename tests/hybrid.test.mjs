@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { identify, resetAccessCache } from "../src/access.ts";
 import { resolvePasskeyProviderName, ZERO_AAGUID } from "../src/aaguid.ts";
 import {
   createOwnerSessionCookieValue,
@@ -509,7 +510,7 @@ test("MCP trial_pr runs server code for the owner, on fresh storage and without 
   const bootSrc = fs.readFileSync(path.join(root, "src/boot.ts"), "utf8");
   const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
 
-  assert.match(bootSrc, /trialPullRequest\(appId, Number\(args\.id\), "owner-mcp", true\)/);
+  assert.match(bootSrc, /trialPullRequest\(target, Number\(args\.id\), "owner-mcp", true\)/);
   // The owner check comes before any MCP tool runs.
   const route = workerSrc.slice(workerSrc.indexOf('if (subPath === "/mcp"'));
   assert.ok(route.indexOf("if (!owner.ok)") > 0);
@@ -576,4 +577,67 @@ test("sandboxed previews start workers from blobs without loosening the policy",
   const headers = read("public/_headers");
   assert.match(headers, /\/preview-worker\.js\n  Cache-Control: no-cache\n  Access-Control-Allow-Origin: \*/);
   assert.ok(read("scripts/sync-ewa.mjs").includes(headers.replaceAll("`", "\\`")));
+});
+
+const ACCESS = { ACCESS_TEAM_DOMAIN: "team.example", ACCESS_AUD: "lab-aud" };
+const RS256 = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+const accessKeys = await crypto.subtle.generateKey(RS256, true, ["sign", "verify"]);
+const accessJwk = { ...(await crypto.subtle.exportKey("jwk", accessKeys.publicKey)), kid: "k1" };
+const accessFetch = async (url) => {
+  assert.equal(url, "https://team.example/cdn-cgi/access/certs");
+  return Response.json({ keys: [accessJwk] });
+};
+const base64url = (data) => Buffer.from(data).toString("base64url");
+async function accessToken(claims, header = {}, key = accessKeys.privateKey) {
+  const body = { aud: ["lab-aud"], iss: "https://team.example", exp: Date.now() / 1000 + 60, ...claims };
+  const signed = `${base64url(JSON.stringify({ alg: "RS256", kid: "k1", ...header }))}.${base64url(JSON.stringify(body))}`;
+  return `${signed}.${base64url(await crypto.subtle.sign(RS256.name, key, Buffer.from(signed)))}`;
+}
+const as = (token) => ({ "cf-access-jwt-assertion": token });
+const OWNER = as(await accessToken({ email: "owner@example.com" }));
+const AGENT = as(await accessToken({ common_name: "abc.access", sub: "" }));
+
+test("Access tokens tell the owner from an agent, and invalid ones are refused", async () => {
+  const who = (token, config = ACCESS) => identify(new Request("https://ewa.example/_fabric/admin", { headers: token ? as(token) : {} }), config, accessFetch);
+  assert.deepEqual(await who(OWNER["cf-access-jwt-assertion"]), { role: "owner", name: "owner@example.com" });
+  assert.equal((await who(AGENT["cf-access-jwt-assertion"])).role, "owner-agent");
+  assert.equal(await who(OWNER["cf-access-jwt-assertion"], {}), null);
+
+  const email = "owner@example.com";
+  const stranger = await crypto.subtle.generateKey(RS256, true, ["sign", "verify"]);
+  const [head, , signature] = OWNER["cf-access-jwt-assertion"].split(".");
+  const refused = {
+    none: "",
+    garbage: "a.b.c",
+    "no identity": await accessToken({}),
+    "other application": await accessToken({ email, aud: ["other"] }),
+    "other team": await accessToken({ email, iss: "https://other.example" }),
+    expired: await accessToken({ email, exp: Date.now() / 1000 - 1 }),
+    "no expiry": await accessToken({ email, exp: undefined }),
+    "not valid yet": await accessToken({ email, nbf: Date.now() / 1000 + 600 }),
+    "other key": await accessToken({ email }, {}, stranger.privateKey),
+    "unknown key": await accessToken({ email }, { kid: "k2" }),
+    unsigned: await accessToken({ email }, { alg: "none" }),
+    "changed claims": `${head}.${base64url(JSON.stringify({ email, aud: ["lab-aud"], iss: "https://team.example", exp: 9e9 }))}.${signature}`,
+  };
+  for (const [name, token] of Object.entries(refused)) assert.equal(await who(token), null, name);
+
+  resetAccessCache();
+  const down = async () => new Response("", { status: 500 });
+  assert.equal(await identify(new Request("https://ewa.example/_fabric/admin", { headers: OWNER }), ACCESS, down), null);
+});
+
+test("Cloudflare sign-in checks who is calling before it starts a session or runs a tool", () => {
+  const workerSrc = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+  const route = workerSrc.slice(workerSrc.indexOf('subPath === "/admin"'), workerSrc.indexOf("// Passkey & account auth endpoints"));
+  const check = route.indexOf("if (!who) return");
+  assert.ok(check > 0);
+  assert.ok(check < route.indexOf("boot.handleMcp("));
+  assert.ok(route.indexOf('who.role !== "owner-agent" || request.headers.has("origin")') < route.indexOf("boot.handleMcp("));
+  assert.ok(route.indexOf('if (who.role !== "owner") return') > 0);
+  assert.ok(route.indexOf('if (who.role !== "owner") return') < route.indexOf("boot.startAccessOwnerSession("));
+
+  const reply = workerSrc.slice(workerSrc.indexOf("const replyMatch"), workerSrc.indexOf('subPath === "/source"'));
+  assert.ok(reply.indexOf("if (!owner.ok)") > 0);
+  assert.ok(reply.indexOf("if (!owner.ok)") < reply.indexOf("boot.addOwnerReply("));
 });

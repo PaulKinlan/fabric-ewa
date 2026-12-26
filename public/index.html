@@ -141,7 +141,7 @@
         <div id="fabric-inbox-log" class="inbox-log"></div>
         <form id="fabric-inbox-form" class="row-form">
           <input id="fabric-inbox-input" type="text" required placeholder="Ask about plugins, facets, trials, or source files…">
-          <button type="submit" class="primary">Send</button>
+          <button type="submit" id="fabric-inbox-send" class="primary">Send</button>
         </form>
       </div>
     </section>
@@ -156,6 +156,12 @@
       <div id="account-signed-out">
         <p id="owner-claim-notice" class="alert-banner" hidden>No owner account exists yet — the first Passkey account created here automatically becomes the Owner.</p>
         <p id="passkey-cap-notice" class="muted-text" hidden>This browser does not report platform passkey support. You can still attach a hardware security key if supported.</p>
+
+        <div id="cloudflare-sign-in" class="auth-card" hidden>
+          <h3>Site owner</h3>
+          <p class="muted-text">Use the Cloudflare sign-in for this site.</p>
+          <a class="button primary" href="/_fabric/admin">Sign in with Cloudflare</a>
+        </div>
 
         <div class="auth-grid">
           <form id="passkey-login-form" class="auth-card">
