@@ -95,6 +95,24 @@ test("public client scripts contain zero unsafe HTML injection sinks", () => {
   }
 });
 
+test("security: workbench plugins run in a worker with no network access", () => {
+  // The policy must be in both files, because sync-ewa.mjs regenerates public/_headers.
+  for (const rel of ["public/_headers", "scripts/sync-ewa.mjs"]) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8");
+    const policy = src.match(/^\/plugin-worker\.js\n\s+Content-Security-Policy: (.*)$/m)?.[1] ?? "";
+    assert.match(policy, /connect-src 'none'/, rel);
+    assert.match(policy, /script-src blob:;/, rel);
+    assert.match(policy, /worker-src 'none'/, rel);
+  }
+  // A blob: worker would inherit the page's policy, which allows same-origin requests.
+  const host = fs.readFileSync(path.join(root, "public/ewa-host.js"), "utf8");
+  assert.match(host, /new Worker\("\/plugin-worker\.js"\)/);
+  assert.doesNotMatch(host, /createObjectURL/);
+  const worker = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
+  const pagePolicy = worker.match(/const WORKBENCH_CSP =\s*"([^"]+)"/)?.[1] ?? "";
+  assert.match(pagePolicy, /worker-src 'self';/);
+});
+
 test("all 13 synced EWA demos exist with app.html and survey server plugin wraps cleanly", () => {
   assert.equal(EWA_DEMO_NAMES.length, 13);
   for (const slug of EWA_DEMO_NAMES) {
@@ -406,22 +424,4 @@ test("security: server-plugin previews cannot see owner credentials or choose th
   assert.equal(res.headers.get("set-cookie"), null);
   assert.equal(res.headers.get("access-control-allow-origin"), null);
   assert.equal(await res.text(), "<script>1</script>");
-});
-
-test("security: workbench plugins run in a worker with no network access", () => {
-  // The policy must be in both files, because sync-ewa.mjs regenerates public/_headers.
-  for (const rel of ["public/_headers", "scripts/sync-ewa.mjs"]) {
-    const src = fs.readFileSync(path.join(root, rel), "utf8");
-    const policy = src.match(/^\/plugin-worker\.js\n\s+Content-Security-Policy: (.*)$/m)?.[1] ?? "";
-    assert.match(policy, /connect-src 'none'/, rel);
-    assert.match(policy, /script-src blob:;/, rel);
-    assert.match(policy, /worker-src 'none'/, rel);
-  }
-  // A blob: worker would inherit the page's policy, which allows same-origin requests.
-  const host = fs.readFileSync(path.join(root, "public/ewa-host.js"), "utf8");
-  assert.match(host, /new Worker\("\/plugin-worker\.js"\)/);
-  assert.doesNotMatch(host, /createObjectURL/);
-  const worker = fs.readFileSync(path.join(root, "src/worker.ts"), "utf8");
-  const pagePolicy = worker.match(/const WORKBENCH_CSP =\s*"([^"]+)"/)?.[1] ?? "";
-  assert.match(pagePolicy, /worker-src 'self';/);
 });
