@@ -131,6 +131,10 @@ npm run dev     # local Wrangler dev server
 npm run deploy  # deploy to Cloudflare Workers
 ```
 
+## Deployment
+
+Cloudflare Workers Builds is connected to this repository. Every push to `main` runs `npx wrangler deploy` and updates the [live deployment](https://fabric-ewa.kinlan-test.workers.dev). Tests do not run as part of that build, so run `npm run check` before merging.
+
 ## License
 
 [Apache License 2.0](LICENSE).
