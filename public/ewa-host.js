@@ -1,5 +1,5 @@
 // Minimal clean-room Extensible Web Apps host kernel + Fabric inspector.
-// Runs each plugin inside its own isolated Web Worker via blob URL, enforces
+// Runs each plugin inside its own network-blocked Web Worker (plugin-worker.js), enforces
 // manifest permissions on every message, renders declarative node trees safely
 // with createElement + textContent, and promotes local plugins to Fabric PRs.
 
@@ -57,71 +57,6 @@ function logTrace(text, kind = "") {
   while (traceLog.children.length > 40) traceLog.removeChild(traceLog.lastChild);
 }
 document.getElementById("clear-trace-btn").addEventListener("click", () => clearNode(traceLog));
-
-// Runtime injected ahead of plugin code inside each isolated Web Worker.
-const WORKER_BOOTSTRAP = `
-let __nextId = 1;
-const __pending = new Map();
-const __handlers = new Map();
-let __actionHandler = null;
-
-function __call(service, op, arg) {
-  return new Promise((resolve, reject) => {
-    const id = __nextId++;
-    __pending.set(id, { resolve, reject });
-    self.postMessage({ type: "call", id, service, op, arg });
-  });
-}
-
-const __ctx = {
-  ui: {
-    render(slot, tree) {
-      self.postMessage({ type: "render", slot, tree });
-    },
-    onAction(fn) {
-      __actionHandler = fn;
-    }
-  },
-  items: {
-    list() { return __call("items", "list"); },
-    add(item) { return __call("items", "add", item); },
-    toggle(id, done) { return __call("items", "toggle", { id, done }); },
-    remove(id) { return __call("items", "remove", { id }); }
-  },
-  theme: {
-    set(tokens) { return __call("theme", "set", tokens); }
-  },
-  on(event, fn) {
-    if (!__handlers.has(event)) __handlers.set(event, []);
-    __handlers.get(event).push(fn);
-  },
-  emit(event, payload) {
-    self.postMessage({ type: "emit", event, payload });
-  }
-};
-
-self.onmessage = async (ev) => {
-  const msg = ev.data || {};
-  if (msg.type === "reply") {
-    const entry = __pending.get(msg.id);
-    if (!entry) return;
-    __pending.delete(msg.id);
-    if (msg.ok) entry.resolve(msg.value);
-    else entry.reject(new Error(msg.error || "Denied"));
-    return;
-  }
-  if (msg.type === "event") {
-    for (const fn of __handlers.get(msg.event) || []) {
-      try { await fn(msg.payload); } catch (err) { self.postMessage({ type: "error", error: String(err) }); }
-    }
-    return;
-  }
-  if (msg.type === "action" && __actionHandler) {
-    try { await __actionHandler(msg.action, msg.value); } catch (err) { self.postMessage({ type: "error", error: String(err) }); }
-    return;
-  }
-};
-`;
 
 function renderSafeTree(spec, pluginId, worker) {
   if (!spec || typeof spec !== "object") return null;
@@ -302,16 +237,9 @@ function mountPluginView(manifest, slotName, tree, worker) {
 
 function startPlugin(manifest, source, isUser = false) {
   stopPlugin(manifest.id);
-  const moduleCode = `${WORKER_BOOTSTRAP}\n${source}\nexport const __run = typeof default === "function" ? default : null;\n`;
-  // Transform `export default` into a callable binding inside the classic/module blob worker.
-  const runnable = source
-    .replace(/export\s+const\s+manifest\s*=/, "const manifest =")
-    .replace(/export\s+default\s+/, "const __pluginMain = ");
-  void moduleCode;
-  const blobSource = `${WORKER_BOOTSTRAP}\n${runnable}\nif (typeof __pluginMain === "function") __pluginMain(__ctx);\n`;
-  const url = URL.createObjectURL(new Blob([blobSource], { type: "text/javascript" }));
-  const worker = new Worker(url);
-  URL.revokeObjectURL(url);
+  // Served with `connect-src 'none'`, so the plugin can only reach data through the messages below.
+  const worker = new Worker("/plugin-worker.js");
+  worker.postMessage({ type: "start", source });
 
   const perms = new Set(manifest.permissions || []);
 
