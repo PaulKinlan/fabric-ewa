@@ -520,14 +520,22 @@ test("MCP trial_pr runs server code for the owner, on fresh storage and without 
   assert.equal(bootSrc.match(/env: \{\},\s*globalOutbound: null,/g).length, loads);
 });
 
-test("workbench panels come before the plugin slots, so they open next to their buttons", () => {
+test("workbench views and customize panel are wired to their navigation controls", () => {
   const html = fs.readFileSync(path.join(root, "public/index.html"), "utf8");
   for (const name of ["customize", "fabric", "account"]) {
     const button = html.indexOf(`id="open-${name}-btn"`);
-    const drawer = html.indexOf(`<section id="${name}-drawer"`);
-    assert.ok(button > 0 && button < drawer);
-    assert.ok(drawer < html.indexOf('id="slot-header-extra"'));
+    const panel = html.indexOf(`<section id="${name}-drawer"`);
+    assert.ok(button > 0 && button < panel, `${name} button must precede its panel`);
   }
+  for (const view of ["apps", "inbox", "prs", "code"]) {
+    assert.ok(html.includes(`id="nav-${view}-btn"`), `missing top-bar button for ${view}`);
+  }
+  const appsStart = html.indexOf('<section id="apps-view"');
+  const fabricStart = html.indexOf('<section id="fabric-drawer"');
+  const accountStart = html.indexOf('<section id="account-drawer"');
+  const customizeStart = html.indexOf('<section id="customize-drawer"');
+  const slotsStart = html.indexOf('id="slot-header-extra"');
+  assert.ok(appsStart > 0 && appsStart < slotsStart && slotsStart < customizeStart && customizeStart < fabricStart && fabricStart < accountStart);
 });
 
 test("inbox: only the owner can list conversations across apps", () => {

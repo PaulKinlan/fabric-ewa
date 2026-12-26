@@ -4,254 +4,351 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>fabric-ewa — Hybrid Fabric × Extensible Web Apps</title>
-  <link rel="fabric" href="/_fabric" title="Live Fabric source, data export, pull requests, cloned-facet trials, and owner MCP.">
+  <title>fabric-ewa — Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b57d0'/%3E%3Cpath d='M9 9h14v4H13v4h8v4h-8v4H9z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="fabric" href="/_fabric" title="Live Fabric source, data export, pull requests, Dynamic Worker trials, and owner MCP.">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <p class="visually-hidden">This hybrid app runs on Fabric + Extensible Web Apps. GET /_fabric for source, data, pull requests, and cloned Dynamic Worker facet trials.</p>
-  <div class="shell">
-    <header class="masthead">
-      <div class="masthead-top">
-        <div>
-          <p class="eyebrow">Fabric × Extensible Web Apps</p>
-          <h1>fabric-ewa Workbench</h1>
-        </div>
-        <div class="header-actions">
-          <span id="version-badge" class="pill">v?</span>
-          <a href="/_fabric" target="_blank" rel="noopener">/_fabric</a>
-          <a href="/_fabric/fork" target="_blank" rel="noopener">fork</a>
-          <button type="button" id="open-customize-btn" aria-controls="customize-drawer" aria-expanded="false" class="primary">Customize</button>
-          <button type="button" id="open-fabric-btn" aria-controls="fabric-drawer" aria-expanded="false">Fabric Inspector</button>
-          <button type="button" id="open-account-btn" aria-controls="account-drawer" aria-expanded="false">Sign In</button>
-        </div>
+  <p class="visually-hidden">This hybrid app runs on Fabric + Extensible Web Apps. GET /_fabric for source, data, pull requests, and Dynamic Worker facet trials.</p>
+  <div class="wb-shell">
+    <header class="wb-topbar">
+      <div class="wb-brand">
+        <a href="/" class="wb-title">fabric-ewa</a>
+        <span id="version-badge" class="pill">v?</span>
       </div>
-      <p class="subtitle">Server state runs inside a <strong>Fabric Dynamic Worker</strong> with a SQLite facet. UI features run inside <strong>EWA Web Worker plugins</strong> gated by manifests. Customize locally, then click <strong>Promote to Fabric PR</strong> and trial it on a cloned facet. Read <a href="https://fabric.stevekrouse.com/protocol">the Fabric protocol</a> on Steve Krouse's site.</p>
+
+      <nav class="wb-nav" aria-label="Workbench views">
+        <button type="button" id="nav-apps-btn" data-view="apps" aria-current="page">Apps</button>
+        <button type="button" id="nav-inbox-btn" data-view="inbox">Inbox <span id="nav-inbox-count" class="nav-count"></span></button>
+        <button type="button" id="nav-prs-btn" data-view="prs">Pull Requests <span id="nav-prs-count" class="nav-count"></span></button>
+        <button type="button" id="nav-code-btn" data-view="code">Code</button>
+      </nav>
+
+      <div class="wb-top-actions">
+        <a href="/_fabric" target="_blank" rel="noopener" class="top-link">/_fabric</a>
+        <a href="/_fabric/fork" target="_blank" rel="noopener" class="top-link">Fork</a>
+        <button type="button" id="fabric-copy-link-btn" class="small-btn">Copy link</button>
+        <button type="button" id="open-account-btn" aria-controls="account-drawer" aria-expanded="false">Sign In</button>
+      </div>
     </header>
 
-    <!-- Panels sit right under the buttons that open them. Below the plugin slots they opened
-         off screen on a phone, so the buttons appeared to do nothing. -->
-    <section id="customize-drawer" class="drawer" hidden>
-      <div class="drawer-head">
-        <h2>Customize (EWA Local Plugins)</h2>
-        <button type="button" data-close="customize-drawer">Close</button>
-      </div>
-      <p class="muted-text">Toggle linked plugins, add sample user plugins behind a Manifest Review Card, or write a plugin and promote it directly to an upstream Fabric PR.</p>
+    <main class="wb-stage">
+      <!-- Hidden compatibility triggers for existing observers/links -->
+      <button type="button" id="open-fabric-btn" aria-controls="fabric-drawer" aria-expanded="false" hidden>Fabric Inspector</button>
 
-      <h3>Linked Plugins (from live version)</h3>
-      <div id="linked-plugins-list" class="plugin-list"></div>
-
-      <h3>Sample User Plugins (local to this tab)</h3>
-      <div id="sample-plugins-list" class="plugin-list"></div>
-
-      <h3>Write or Edit a Local Plugin</h3>
-      <div id="review-card" class="review-card" hidden>
-        <strong id="review-title">Review Plugin Capabilities</strong>
-        <p id="review-meta" class="muted-text"></p>
-        <pre id="review-code"></pre>
-        <div class="row-actions">
-          <button type="button" id="review-accept-btn" class="primary">Accept &amp; Run in Worker</button>
-          <button type="button" id="review-cancel-btn">Cancel</button>
-        </div>
-      </div>
-
-      <textarea id="custom-plugin-editor" rows="12" spellcheck="false"></textarea>
-      <div class="row-actions">
-        <button type="button" id="preview-custom-btn" class="primary">Review &amp; Run Locally</button>
-        <button type="button" id="promote-custom-btn">Promote to Fabric PR</button>
-      </div>
-      <div id="customize-status" class="status-line" aria-live="polite"></div>
-    </section>
-
-    <section id="fabric-drawer" class="drawer" hidden>
-      <div class="drawer-head">
-        <h2>Fabric Inspector (Server Versions &amp; Cloned-Facet Trials)</h2>
-        <div class="header-actions">
-          <label class="inline-label">
-            <span class="muted-text">App:</span>
-            <select id="fabric-app-select" aria-label="Select Fabric app to inspect"></select>
-          </label>
-          <button type="button" id="fabric-copy-link-btn" class="small-btn">Copy link</button>
-          <button type="button" data-close="fabric-drawer">Close</button>
-        </div>
-      </div>
-
-      <div class="tabs">
-        <button type="button" data-ftab="source" aria-selected="true">Source Tree</button>
-        <button type="button" data-ftab="prs" aria-selected="false">Pull Requests &amp; Trials</button>
-        <button type="button" data-ftab="data" aria-selected="false">Public Data Export</button>
-        <button type="button" data-ftab="inbox" aria-selected="false">Agent Inbox</button>
-      </div>
-
-      <div data-fpanel="source">
-        <div class="split">
-          <div class="file-col">
-            <div class="row-actions">
-              <button type="button" id="fabric-new-file-btn" class="small-btn">+ New File</button>
-            </div>
-            <div id="fabric-file-list" class="file-list"></div>
+      <!-- 1. APPS VIEW -->
+      <section id="apps-view" class="wb-view wb-split">
+        <aside class="wb-rail" aria-label="Hosted apps">
+          <div class="wb-rail-head">
+            <strong>Hosted apps</strong>
+            <span id="apps-count" class="muted-text"></span>
           </div>
-          <div class="file-viewer">
-            <div class="viewer-bar">
+          <div id="apps-gallery" class="wb-app-list"></div>
+          <div class="wb-rail-foot">
+            <a href="https://fabric.stevekrouse.com/protocol" target="_blank" rel="noopener">Fabric protocol</a>
+            <a href="/_fabric/fork" target="_blank" rel="noopener">Deploy your own</a>
+          </div>
+        </aside>
+
+        <div class="wb-canvas">
+          <div class="wb-canvas-bar">
+            <div class="wb-canvas-title">
+              <strong id="active-app-title">Workbench</strong>
+              <span id="active-app-meta" class="muted-text">Dynamic Worker SQLite facet + Web Worker plugins</span>
+            </div>
+            <div class="header-actions" id="wb-app-actions">
+              <button type="button" id="open-customize-btn" aria-controls="customize-drawer" aria-expanded="false" class="primary small-btn">Customize</button>
+              <button type="button" id="toggle-trace-btn" aria-controls="trace-strip" aria-expanded="false" class="small-btn">Trace</button>
+              <button type="button" id="inspect-active-code-btn" class="small-btn">Edit code</button>
+            </div>
+            <div class="header-actions" id="demo-app-actions" hidden>
+              <a id="demo-open-link" href="/demos/beats/" target="_blank" rel="noopener" class="small-link">Open full page</a>
+              <a id="demo-fabric-link" href="/demos/beats/_fabric" target="_blank" rel="noopener" class="small-link">/_fabric</a>
+              <button type="button" id="demo-edit-code-btn" class="small-btn primary">Edit code</button>
+              <button type="button" id="demo-prs-btn" class="small-btn">PRs</button>
+            </div>
+          </div>
+
+          <div class="wb-canvas-body" id="wb-live-body">
+            <div id="slot-header-extra" class="slot-row"></div>
+            <div class="workspace-grid">
+              <div id="app-main-slot"><div id="slot-main" class="slot-col"></div></div>
+              <aside id="app-sidebar-slot"><div id="slot-sidebar" class="slot-col"></div></aside>
+            </div>
+
+            <section id="customize-drawer" class="wb-inline-panel" hidden>
+              <div class="drawer-head">
+                <h2>Customize plugins</h2>
+                <button type="button" data-close="customize-drawer" class="small-btn">Close</button>
+              </div>
+              <p class="muted-text">Toggle linked plugins, add local samples behind a capability review card, or promote a plugin straight to a Fabric PR.</p>
+              <h3>Linked plugins</h3>
+              <div id="linked-plugins-list" class="plugin-list"></div>
+              <h3>Sample plugins (local to this tab)</h3>
+              <div id="sample-plugins-list" class="plugin-list"></div>
+              <h3>Plugin editor</h3>
+              <div id="review-card" class="review-card" hidden>
+                <strong id="review-title">Review Plugin Capabilities</strong>
+                <p id="review-meta" class="muted-text"></p>
+                <pre id="review-code"></pre>
+                <div class="row-actions">
+                  <button type="button" id="review-accept-btn" class="primary">Accept &amp; Run in Worker</button>
+                  <button type="button" id="review-cancel-btn">Cancel</button>
+                </div>
+              </div>
+              <textarea id="custom-plugin-editor" rows="10" spellcheck="false"></textarea>
+              <div class="row-actions">
+                <button type="button" id="preview-custom-btn" class="primary">Review &amp; Run Locally</button>
+                <button type="button" id="promote-custom-btn">Promote to Fabric PR</button>
+              </div>
+              <div id="customize-status" class="status-line" aria-live="polite"></div>
+            </section>
+
+            <section id="trace-strip" class="trace-strip" aria-label="Capability kernel trace" hidden>
+              <div class="trace-head">
+                <strong>Plugin Kernel Trace</strong>
+                <button type="button" id="clear-trace-btn" class="small-btn">Clear</button>
+              </div>
+              <div id="trace-log" class="trace-log"></div>
+            </section>
+          </div>
+
+          <iframe id="demo-app-frame" class="wb-app-frame" title="Embedded demo app" hidden></iframe>
+        </div>
+      </section>
+
+      <!-- 2. FABRIC WORKSPACE (INBOX, PULL REQUESTS, CODE, DATA) -->
+      <section id="fabric-drawer" class="wb-view wb-fabric" hidden>
+        <!-- Sub-controls synced with top nav -->
+        <div class="wb-fabric-hidden-tabs" hidden>
+          <button type="button" data-ftab="source" aria-selected="true">Source</button>
+          <button type="button" data-ftab="prs" aria-selected="false">PRs</button>
+          <button type="button" data-ftab="data" aria-selected="false">Data</button>
+          <button type="button" data-ftab="inbox" aria-selected="false">Inbox</button>
+        </div>
+
+        <!-- 2a. CODE & DATA VIEW -->
+        <div data-fpanel="source" class="wb-split">
+          <aside class="wb-rail" aria-label="Source files">
+            <div class="wb-rail-controls">
+              <label class="visually-hidden" for="fabric-app-select">App</label>
+              <select id="fabric-app-select" aria-label="Select Fabric app to inspect"></select>
+              <div class="wb-rail-row">
+                <input id="fabric-file-filter" type="search" placeholder="Filter files…" aria-label="Filter files">
+                <button type="button" id="fabric-new-file-btn" class="small-btn">+ New</button>
+              </div>
+              <div class="wb-seg" role="group" aria-label="Code view mode">
+                <button type="button" id="code-mode-source-btn" aria-pressed="true">Files</button>
+                <button type="button" id="code-mode-data-btn" aria-pressed="false">Data (/_share)</button>
+              </div>
+            </div>
+            <div id="fabric-file-list" class="file-list wb-rail-scroll"></div>
+          </aside>
+
+          <div class="wb-pane">
+            <div class="wb-pane-head">
               <strong id="fabric-file-path">Select a file</strong>
-              <code id="fabric-file-hash"></code>
+              <code id="fabric-file-hash" class="hash-code"></code>
             </div>
-            <textarea id="fabric-file-editor" rows="16" spellcheck="false" placeholder="Select a file from the left (or click + New File) to edit and send a Fabric PR…"></textarea>
-            <div class="row-form">
-              <input id="fabric-pr-note" type="text" placeholder="Short PR note (e.g. Change Beat Pad title or add a plugin)">
-              <button type="button" id="fabric-submit-pr-btn" class="primary">Submit PR &amp; Preview Live</button>
+            <div class="wb-code-body">
+              <textarea id="fabric-file-editor" spellcheck="false" placeholder="Select a file from the left (or click + New) to edit and send a Fabric PR…"></textarea>
             </div>
-            <div id="fabric-editor-status" class="status-line" aria-live="polite"></div>
-            <div id="fabric-editor-links" class="row-actions"></div>
+            <div class="wb-composer">
+              <div class="row-form">
+                <input id="fabric-pr-note" type="text" placeholder="Short PR note (e.g. Update Beat Pad title or add a plugin)">
+                <button type="button" id="fabric-submit-pr-btn" class="primary">Submit PR &amp; Preview</button>
+              </div>
+              <div id="fabric-editor-status" class="status-line" aria-live="polite"></div>
+              <div id="fabric-editor-links" class="row-actions"></div>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div data-fpanel="prs" hidden>
-        <div class="owner-auth-bar">
-          <div class="row-actions">
-            <span id="owner-auth-badge" class="pill">Checking account…</span>
-            <button type="button" id="open-account-from-prs-btn" class="small-btn">Account / Passkey</button>
-            <button type="button" id="refresh-prs-btn" class="small-btn">Refresh PRs</button>
+        <!-- 2b. PUBLIC DATA PANEL -->
+        <div data-fpanel="data" class="wb-split" hidden>
+          <aside class="wb-rail" aria-label="Public data">
+            <div class="wb-rail-controls">
+              <button type="button" id="data-back-to-code-btn" class="small-btn">Back to files</button>
+              <p class="muted-text">Reads <code>GET /_fabric/data/live</code> (explicit <code>GET /_share</code> output from the live facet).</p>
+            </div>
+          </aside>
+          <div class="wb-pane">
+            <div class="wb-pane-head">
+              <strong>Public data export</strong>
+            </div>
+            <div class="wb-pane-scroll">
+              <pre class="wb-data-pre"><code id="fabric-data-body">Loading…</code></pre>
+            </div>
           </div>
-          <div id="owner-auth-status" class="status-line" aria-live="polite"></div>
         </div>
-        <div id="fabric-pr-list" class="queue-list"></div>
-        <div id="fabric-other-prs" hidden>
-          <h3>Open in other apps</h3>
-          <div id="fabric-other-pr-list" class="queue-list"></div>
-        </div>
-      </div>
 
-      <div data-fpanel="data" hidden>
-        <p class="muted-text">Calls <code>GET /_fabric/data/live</code> which invokes <code>GET /_share</code> inside the live Dynamic Worker SQLite facet.</p>
-        <pre><code id="fabric-data-body">Loading…</code></pre>
-      </div>
-
-      <div data-fpanel="inbox" hidden>
-        <p id="fabric-inbox-note" class="muted-text"></p>
-        <div id="fabric-inbox-owner" hidden>
-          <div class="plugin-row-top">
-            <h3>Conversations in all apps</h3>
-            <button type="button" id="refresh-inbox-btn" class="small-btn">Refresh</button>
+        <!-- 2c. PULL REQUESTS 2-PANE VIEW -->
+        <div data-fpanel="prs" class="wb-split" hidden>
+          <aside class="wb-rail" aria-label="Pull requests queue">
+            <div class="wb-rail-controls">
+              <div class="wb-rail-row">
+                <div class="wb-seg" role="group" aria-label="PR status filter">
+                  <button type="button" data-pr-filter="open" aria-pressed="true">Open</button>
+                  <button type="button" data-pr-filter="merged" aria-pressed="false">Merged</button>
+                  <button type="button" data-pr-filter="closed" aria-pressed="false">Closed</button>
+                  <button type="button" data-pr-filter="all" aria-pressed="false">All</button>
+                </div>
+                <button type="button" id="refresh-prs-btn" class="small-btn">Refresh</button>
+              </div>
+              <div class="wb-auth-mini">
+                <span id="owner-auth-badge" class="pill">Checking…</span>
+                <button type="button" id="open-account-from-prs-btn" class="small-btn">Account</button>
+              </div>
+              <div id="owner-auth-status" class="status-line" aria-live="polite"></div>
+            </div>
+            <div class="wb-rail-scroll">
+              <div id="fabric-pr-list" class="wb-list"></div>
+              <div id="fabric-other-prs" hidden>
+                <div class="wb-group-label">Other apps</div>
+                <div id="fabric-other-pr-list" class="wb-list"></div>
+              </div>
+            </div>
+          </aside>
+          <div id="fabric-pr-detail" class="wb-pane">
+            <div class="wb-empty">Select a pull request on the left to inspect its diff, trial status, and review actions.</div>
           </div>
-          <div id="fabric-inbox-threads" class="queue-list"></div>
-        </div>
-        <h3 id="fabric-inbox-heading">New conversation</h3>
-        <div id="fabric-inbox-log" class="inbox-log"></div>
-        <form id="fabric-inbox-form" class="row-form">
-          <input id="fabric-inbox-input" type="text" required placeholder="Ask about plugins, facets, trials, or source files…">
-          <button type="submit" id="fabric-inbox-send" class="primary">Send</button>
-        </form>
-      </div>
-    </section>
-
-    <section id="account-drawer" class="drawer" hidden>
-      <div class="drawer-head">
-        <h2>Account &amp; Passkeys</h2>
-        <button type="button" data-close="account-drawer">Close</button>
-      </div>
-      <div id="account-status" class="status-line" aria-live="polite"></div>
-
-      <div id="account-signed-out">
-        <p id="owner-claim-notice" class="alert-banner" hidden>No owner account exists yet — the first Passkey account created here automatically becomes the Owner.</p>
-        <p id="passkey-cap-notice" class="muted-text" hidden>This browser does not report platform passkey support. You can still attach a hardware security key if supported.</p>
-
-        <div id="cloudflare-sign-in" class="auth-card" hidden>
-          <h3>Site owner</h3>
-          <p class="muted-text">Use the Cloudflare sign-in for this site.</p>
-          <a class="button primary" href="/_fabric/admin">Sign in with Cloudflare</a>
         </div>
 
-        <div class="auth-grid">
-          <form id="passkey-login-form" class="auth-card">
-            <h3>Sign In with Passkey</h3>
-            <p class="muted-text">Use a saved passkey on this device, password manager, or security key.</p>
-            <label for="passkey-login-username">Username (optional for passkey autofill)</label>
-            <input id="passkey-login-username" name="username" type="text" autocomplete="username webauthn" placeholder="your-username">
-            <button type="submit" id="passkey-login-btn" class="primary">Sign in with Passkey</button>
-          </form>
+        <!-- 2d. INBOX 2-PANE VIEW -->
+        <div data-fpanel="inbox" class="wb-split" hidden>
+          <aside class="wb-rail" aria-label="Inbox conversations">
+            <div class="wb-rail-controls">
+              <div class="wb-rail-row">
+                <strong class="rail-heading">Inbox</strong>
+                <div class="wb-rail-row-btns">
+                  <button type="button" id="new-inbox-conv-btn" class="small-btn">New test</button>
+                  <button type="button" id="refresh-inbox-btn" class="small-btn">Refresh</button>
+                </div>
+              </div>
+              <div class="wb-rail-row">
+                <div class="wb-seg" role="group" aria-label="Filter inbox threads">
+                  <button type="button" data-inbox-filter="needs" aria-pressed="false">Needs reply</button>
+                  <button type="button" data-inbox-filter="all" aria-pressed="true">All</button>
+                </div>
+                <select id="inbox-app-filter" aria-label="Filter inbox by app">
+                  <option value="all">All apps</option>
+                </select>
+              </div>
+              <input id="inbox-search" type="search" placeholder="Search conversations…" aria-label="Search inbox conversations">
+              <p id="fabric-inbox-note" class="muted-text compact-note"></p>
+            </div>
+            <div id="fabric-inbox-owner" class="wb-rail-scroll" hidden>
+              <div id="fabric-inbox-threads" class="wb-list"></div>
+            </div>
+          </aside>
 
-          <form id="passkey-register-form" class="auth-card">
-            <h3>Create Account</h3>
-            <p class="muted-text">No password required. Your PRs will be attributed to <code>@username</code>.</p>
-            <label for="passkey-reg-username">Username</label>
-            <input id="passkey-reg-username" name="username" type="text" required minlength="2" maxlength="32" autocomplete="username" placeholder="paul">
-            <label for="passkey-reg-display">Display name</label>
-            <input id="passkey-reg-display" name="displayName" type="text" maxlength="64" autocomplete="name" placeholder="Paul Kinlan">
-            <button type="submit" id="passkey-register-btn" class="primary">Create Account with Passkey</button>
-          </form>
-        </div>
-      </div>
-
-      <div id="account-signed-in" hidden>
-        <div class="row-actions">
-          <strong id="account-user-heading">@user</strong>
-          <span id="account-role-badge" class="pill">member</span>
-          <button type="button" id="account-signout-btn" class="small-btn">Sign Out</button>
-        </div>
-
-        <form id="account-profile-form" class="auth-card">
-          <h3>Profile</h3>
-          <div class="row-form">
-            <label class="field-col">
-              <span>Username</span>
-              <input id="account-profile-username" type="text" required minlength="2" maxlength="32">
-            </label>
-            <label class="field-col">
-              <span>Display name</span>
-              <input id="account-profile-display" type="text" required maxlength="64">
-            </label>
+          <div class="wb-pane">
+            <div class="wb-pane-head">
+              <div class="wb-pane-head-meta">
+                <button type="button" id="inbox-back-btn" class="wb-back small-btn">Back</button>
+                <strong id="fabric-inbox-heading">New conversation</strong>
+                <span id="fabric-inbox-mode-pill" class="pill">Visitor test</span>
+              </div>
+              <div class="header-actions">
+                <button type="button" id="inbox-open-app-btn" class="small-btn" hidden>Open app</button>
+              </div>
+            </div>
+            <div id="fabric-inbox-log" class="wb-pane-scroll inbox-log"></div>
+            <form id="fabric-inbox-form" class="wb-composer">
+              <textarea id="fabric-inbox-input" rows="3" required placeholder="Ask about plugins, facets, trials, or source files… (Ctrl/Cmd+Enter to send)"></textarea>
+              <div class="wb-composer-foot">
+                <span id="fabric-inbox-hint" class="muted-text">Ctrl/Cmd+Enter to send</span>
+                <button type="submit" id="fabric-inbox-send" class="primary">Send</button>
+              </div>
+            </form>
           </div>
-          <div class="row-actions">
-            <button type="submit">Save Profile</button>
-          </div>
-        </form>
-
-        <div class="auth-card">
-          <div class="plugin-row-top">
-            <h3>Registered Passkeys</h3>
-            <button type="button" id="add-passkey-btn" class="primary small-btn">+ Add Passkey</button>
-          </div>
-          <div id="passkey-list" class="plugin-list"></div>
         </div>
+      </section>
 
-        <div id="owner-users-card" class="auth-card" hidden>
-          <div class="plugin-row-top">
-            <h3>Accounts &amp; Roles (Owner)</h3>
-            <button type="button" id="refresh-users-btn" class="small-btn">Refresh</button>
+      <!-- 3. ACCOUNT VIEW -->
+      <section id="account-drawer" class="wb-view wb-account-view" hidden>
+        <div class="wb-account-inner">
+          <div class="drawer-head">
+            <h1>Account &amp; Passkeys</h1>
+            <button type="button" data-close="account-drawer" class="small-btn">Back to workbench</button>
           </div>
-          <div id="owner-users-list" class="plugin-list"></div>
+          <div id="account-status" class="status-line" aria-live="polite"></div>
+
+          <div id="account-signed-out">
+            <p id="owner-claim-notice" class="alert-banner" hidden>No owner account exists yet — the first Passkey account created here automatically becomes the Owner.</p>
+            <p id="passkey-cap-notice" class="muted-text" hidden>This browser does not report platform passkey support. You can still attach a hardware security key if supported.</p>
+
+            <div id="cloudflare-sign-in" class="auth-card" hidden>
+              <h2>Site owner</h2>
+              <p class="muted-text">Use the Cloudflare sign-in for this site.</p>
+              <a class="button primary" href="/_fabric/admin">Sign in with Cloudflare</a>
+            </div>
+
+            <div class="auth-grid">
+              <form id="passkey-login-form" class="auth-card">
+                <h2>Sign In with Passkey</h2>
+                <p class="muted-text">Use a saved passkey on this device, password manager, or security key.</p>
+                <label for="passkey-login-username">Username (optional for passkey autofill)</label>
+                <input id="passkey-login-username" name="username" type="text" autocomplete="username webauthn" placeholder="your-username">
+                <button type="submit" id="passkey-login-btn" class="primary">Sign in with Passkey</button>
+              </form>
+
+              <form id="passkey-register-form" class="auth-card">
+                <h2>Create Account</h2>
+                <p class="muted-text">No password required. Your PRs will be attributed to <code>@username</code>.</p>
+                <label for="passkey-reg-username">Username</label>
+                <input id="passkey-reg-username" name="username" type="text" required minlength="2" maxlength="32" autocomplete="username" placeholder="paul">
+                <label for="passkey-reg-display">Display name</label>
+                <input id="passkey-reg-display" name="displayName" type="text" maxlength="64" autocomplete="name" placeholder="Paul Kinlan">
+                <button type="submit" id="passkey-register-btn" class="primary">Create Account with Passkey</button>
+              </form>
+            </div>
+          </div>
+
+          <div id="account-signed-in" hidden>
+            <div class="row-actions">
+              <strong id="account-user-heading">@user</strong>
+              <span id="account-role-badge" class="pill">member</span>
+              <button type="button" id="account-signout-btn" class="small-btn">Sign Out</button>
+            </div>
+
+            <form id="account-profile-form" class="auth-card">
+              <h2>Profile</h2>
+              <div class="row-form">
+                <label class="field-col">
+                  <span>Username</span>
+                  <input id="account-profile-username" type="text" required minlength="2" maxlength="32">
+                </label>
+                <label class="field-col">
+                  <span>Display name</span>
+                  <input id="account-profile-display" type="text" required maxlength="64">
+                </label>
+              </div>
+              <div class="row-actions">
+                <button type="submit">Save Profile</button>
+              </div>
+            </form>
+
+            <div class="auth-card">
+              <div class="plugin-row-top">
+                <h2>Registered Passkeys</h2>
+                <button type="button" id="add-passkey-btn" class="primary small-btn">+ Add Passkey</button>
+              </div>
+              <div id="passkey-list" class="plugin-list"></div>
+            </div>
+
+            <div id="owner-users-card" class="auth-card" hidden>
+              <div class="plugin-row-top">
+                <h2>Accounts &amp; Roles (Owner)</h2>
+                <button type="button" id="refresh-users-btn" class="small-btn">Refresh</button>
+              </div>
+              <div id="owner-users-list" class="plugin-list"></div>
+            </div>
+          </div>
         </div>
-      </div>
-    </section>
-
-    <div id="slot-header-extra" class="slot-row"></div>
-
-    <div class="workspace-grid">
-      <main id="app-main-slot">
-        <div id="slot-main" class="slot-col"></div>
-      </main>
-      <aside id="app-sidebar-slot">
-        <div id="slot-sidebar" class="slot-col"></div>
-      </aside>
-    </div>
-
-    <section class="trace-strip" aria-label="Capability kernel trace">
-      <div class="trace-head">
-        <strong>Plugin Kernel Trace</strong>
-        <button type="button" id="clear-trace-btn" class="small-btn">Clear</button>
-      </div>
-      <div id="trace-log" class="trace-log"></div>
-    </section>
-
-    <section class="gallery-section" aria-labelledby="gallery-heading">
-      <div class="trace-head">
-        <h2 id="gallery-heading">Fabric-Hosted Extensible Web Apps (13 demos + live Survey server plugin)</h2>
-        <span class="muted-text">Each app has its own SQLite version history, SHA-256 manifest, PR queue &amp; <code>/_fabric</code></span>
-      </div>
-      <div id="apps-gallery" class="apps-gallery"></div>
-    </section>
+      </section>
+    </main>
   </div>
   <script type="module" src="/ewa-host.js"></script>
 </body>
