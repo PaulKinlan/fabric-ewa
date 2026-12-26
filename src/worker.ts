@@ -12,6 +12,7 @@ import {
 } from "./auth.ts";
 import { Boot, type BootEnv, isValidAppId, type PublicUser } from "./boot.ts";
 import { resolveRpConfig } from "./passkeys.ts";
+import { previewFileHeaders, secureServerPreviewResponse, serverPreviewRequestHeaders } from "./preview-headers.ts";
 import { constantTimeEqual, sanitizeRepoPath } from "./protocol.ts";
 
 export { Boot };
@@ -41,22 +42,6 @@ const EWA_PERMISSIONS_POLICY =
 
 const DEPLOY_TO_CLOUDFLARE_URL =
   "https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-ewa";
-
-function buildPreviewCsp(origin: string): string {
-  return [
-    "sandbox allow-scripts allow-forms",
-    `default-src ${origin} data: blob:`,
-    `script-src ${origin} blob:`,
-    `worker-src ${origin} blob:`,
-    `style-src ${origin} 'unsafe-inline'`,
-    `img-src ${origin} data: blob:`,
-    `connect-src ${origin}`,
-    "object-src 'none'",
-    `base-uri ${origin}`,
-    "form-action 'none'",
-    "frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*",
-  ].join("; ");
-}
 
 function senderPrefix(request: Request): string {
   const ip = request.headers.get("cf-connecting-ip") ?? "local";
@@ -1198,16 +1183,17 @@ export default {
       const innerUrl = new URL(`/answer${url.search}`, "https://fabric-app");
       const innerReq = new Request(innerUrl.href, {
         method,
-        headers: request.headers,
+        headers: serverPreviewRequestHeaders(request.headers),
         body: method === "POST" ? request.body : undefined,
       });
-      return boot.forwardToPrPreviewServerPlugin(
+      const previewRes = await boot.forwardToPrPreviewServerPlugin(
         "survey",
         prId,
         "collect.js",
         innerReq,
         senderPrefix(request),
       );
+      return secureServerPreviewResponse(previewRes, url.origin, pathname, prId);
     }
 
     // 7b2. Trusted host preview shell with Pattern 1 shadow storage over MessageChannel
@@ -1263,15 +1249,11 @@ export default {
       const headers: Record<string, string> = {
         "Content-Type": contentTypeForPath(safe),
         "X-Fabric-Preview-PR": String(prId),
-        "X-Robots-Tag": "noindex, nofollow",
-        "Cache-Control": "no-store",
-        ...BASE_HEADERS,
+        ...previewFileHeaders(url.origin),
         ...(!isAppHtml ? publicCorsHeaders(request) : {}),
       };
       if (isAppHtml) {
         headers["Link"] = `</demos/${appId}/_fabric>; rel="fabric"`;
-        headers["Content-Security-Policy"] = buildPreviewCsp(url.origin);
-        headers["Referrer-Policy"] = "no-referrer";
         headers["Permissions-Policy"] = EWA_PERMISSIONS_POLICY;
       }
       return new Response(method === "HEAD" ? null : body, { status: 200, headers });
