@@ -21,7 +21,7 @@ import {
 } from "../src/passkeys.ts";
 import { buildUiUrl, parseUiState } from "../public/ui-state.js";
 import { generateInboxReply } from "../src/inbox-agent.ts";
-import { applyChanges, parsePluginManifest, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
+import { applyChanges, applyChangesToLive, parsePluginManifest, revertVersion, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 import { EWA_DEMO_META, EWA_DEMO_NAMES, EWA_DEMOS_SEED } from "../src/ewa-demos-seed.ts";
 import { previewFileHeaders, secureServerPreviewResponse, serverPreviewRequestHeaders } from "../src/preview-headers.ts";
 import { wrapEwaServerPlugin } from "../src/ewa-server-plugin.ts";
@@ -405,4 +405,42 @@ test("security: server-plugin previews cannot see owner credentials or choose th
   assert.equal(res.headers.get("set-cookie"), null);
   assert.equal(res.headers.get("access-control-allow-origin"), null);
   assert.equal(await res.text(), "<script>1</script>");
+});
+
+test("merging a pull request with an old base keeps newer live content", () => {
+  const base = { "a.txt": "one\ntwo\n", "b.txt": "b\n" };
+  const live = { "a.txt": "ONE\ntwo\n", "b.txt": "b\n" };
+
+  // Whole-file writes and deletes of a file that has moved on are refused.
+  for (const change of [{ path: "a.txt", new: "mine\n" }, { path: "a.txt", new: null }]) {
+    const res = applyChangesToLive(base, live, [change]);
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 409);
+    assert.match(res.error, /a\.txt/);
+  }
+  // So is creating a file that someone else has created since.
+  assert.equal(applyChangesToLive({}, { "new.txt": "theirs" }, [{ path: "new.txt", new: "mine" }]).status, 409);
+
+  // An exact patch elsewhere in the file keeps the newer line, and untouched files merge as before.
+  const patched = applyChangesToLive(base, live, [{ path: "a.txt", old: "two", new: "TWO" }, { path: "b.txt", new: "B\n" }]);
+  assert.equal(patched.ok, true);
+  assert.deepEqual(patched.files, { "a.txt": "ONE\nTWO\n", "b.txt": "B\n" });
+  // A patch to text that has since changed is refused.
+  assert.equal(applyChangesToLive(base, live, [{ path: "a.txt", old: "one", new: "1" }]).status, 409);
+});
+
+test("undoing a version reverses only that version", () => {
+  const v1 = { "a.txt": "1", "gone.txt": "g", "c.txt": "c" };
+  const v2 = { "a.txt": "2", "added.txt": "n", "c.txt": "c" };
+  const v3 = { ...v2, "c.txt": "C" };
+
+  const res = revertVersion(v1, v2, v3);
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.files, { "a.txt": "1", "gone.txt": "g", "c.txt": "C" });
+
+  const conflict = revertVersion(v1, v2, { ...v3, "a.txt": "3" });
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.error, /a\.txt/);
+
+  assert.equal(revertVersion(v1, v2, res.files).status, 409);
 });

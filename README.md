@@ -89,12 +89,12 @@ The same `/_fabric/*` surface is mounted at root (`workbench`) and per demo (`/d
 | `/_fabric/fork.mjs` | `GET` | Public | Zero-dependency Node 20+ fork helper writing a deployable Cloudflare Workers project |
 | `/_fabric/pull-requests` | `GET/POST` | Public | Queue prose or JSON `{ note, base, changes }` PRs (never executed live) |
 | `/_fabric/pull-requests/:id/trial` | `POST` | Public (static) / Owner (Dynamic Worker) | Static checks for everyone; Dynamic Worker server trials require owner auth |
-| `/_fabric/pull-requests/:id/merge` | `POST` | Owner | Merges PR onto live head after pre-publish checks |
+| `/_fabric/pull-requests/:id/merge` | `POST` | Owner | Merges PR onto live head after pre-publish checks. Returns `409` if it would overwrite files changed since its base version |
 | `/_fabric/inbox` & `/_fabric/inbox/:conversation` | `POST/GET` | Public | Grounded plain-text Q&A thread (Workers AI backed by live files) |
 | `/_fabric/auth/*` | `GET/POST/PUT/DELETE` | Public / Session / Owner | Passkey registration/sign-in, profile, passkey management, and user role administration |
 | `/_fabric/source` | `POST` | Owner | Trial-run and publish a new version immediately |
-| `/_fabric/undo` | `POST` | Owner | Undo a published version on top of current head |
-| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`search`, `read`, `list_apps`, `history`, `trial_pr`, `publish`, `undo`) |
+| `/_fabric/undo` | `POST` | Owner | Reverses one published version on top of current head, keeping later versions. Returns `409` if a later version changed the same files |
+| `/_fabric/mcp` | `POST` | Owner | JSON-RPC MCP server (`list_apps`, `history`, `read`, `trial_pr`, `merge_pr`, `publish`, `undo`) |
 
 ## Authentication & owner model
 

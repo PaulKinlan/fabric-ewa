@@ -12,7 +12,7 @@ import {
   verifyPasskeyAssertion,
   verifyPasskeyRegistration,
 } from "./passkeys.ts";
-import { applyChanges, constantTimeEqual, parsePluginManifest, type PluginManifest, sha256Hex } from "./protocol.ts";
+import { applyChanges, applyChangesToLive, constantTimeEqual, parsePluginManifest, type PluginManifest, revertVersion, sha256Hex } from "./protocol.ts";
 import { SAMPLE_USER_PLUGINS, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
 
 export interface BootEnv {
@@ -849,27 +849,49 @@ export class Boot extends DurableObject<BootEnv> {
       return { ok: false, status: 400, error: "Provide `changes` or `files`." };
     }
 
-    const trial = await this.trialFiles(appId, nextFiles, `pub-${live.id + 1}`);
+    return this.trialAndWriteVersion(appId, live.id, nextFiles, input.note, input.author);
+  }
+
+  // Writes the exact file set as the next version, once it passes the pre-publish trial.
+  private async trialAndWriteVersion(
+    appId: string,
+    liveId: number,
+    nextFiles: Record<string, string>,
+    note: string,
+    author: string,
+  ): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
+    const nextId = liveId + 1;
+    const trial = await this.trialFiles(appId, nextFiles, `pub-${nextId}`);
     if (!trial.ok) {
       return { ok: false, status: 422, error: "Pre-publish trial failed. Live version unchanged.", trial };
     }
-    const nextId = live.id + 1;
-    await this.writeVersionRow(appId, nextId, nextFiles, input.note || `Version ${nextId}`, input.author);
+    // The trial awaits, so another publish may have landed. Never build on a superseded version.
+    const live = await this.getLiveVersion(appId);
+    if (live.id !== liveId) {
+      return { ok: false, status: 409, error: `Version ${live.id} was published meanwhile. Try again.` };
+    }
+    await this.writeVersionRow(appId, nextId, nextFiles, note || `Version ${nextId}`, author);
     return { ok: true, status: 201, version: nextId, trial };
   }
 
-  async undoVersion(appId: string, targetVersion: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number }> {
+  async undoVersion(appId: string, targetVersion: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
     const live = await this.getLiveVersion(appId);
-    if (targetVersion < 1 || targetVersion > live.id) {
+    if (!Number.isInteger(targetVersion) || targetVersion < 1 || targetVersion > live.id) {
       return { ok: false, status: 404, error: `Version ${targetVersion} not found.` };
     }
-    const restoreFrom = targetVersion === 1 ? 1 : targetVersion - 1;
-    const files = await this.getFileBodies(appId, restoreFrom);
-    if (!files) return { ok: false, status: 404, error: `Could not load version ${restoreFrom}.` };
-    const nextId = live.id + 1;
-    await this.writeVersionRow(appId, nextId, files, `Undo v${targetVersion} (restored v${restoreFrom})`, author);
-    return { ok: true, status: 200, version: nextId };
+    if (targetVersion === 1) {
+      return { ok: false, status: 400, error: "Version 1 is the first version, so there is nothing before it to go back to." };
+    }
+    const before = await this.getFileBodies(appId, targetVersion - 1);
+    const after = await this.getFileBodies(appId, targetVersion);
+    const liveFiles = await this.getFileBodies(appId, live.id);
+    if (!before || !after || !liveFiles) {
+      return { ok: false, status: 404, error: `Could not load the files needed to undo version ${targetVersion}.` };
+    }
+    const reverted = revertVersion(before, after, liveFiles);
+    if (!reverted.ok) return reverted;
+    return this.trialAndWriteVersion(appId, live.id, reverted.files, `Undo v${targetVersion}`, author);
   }
 
   async listPullRequests(appId: string): Promise<PullRequestRecord[]> {
@@ -1087,8 +1109,8 @@ export class Boot extends DurableObject<BootEnv> {
 
   async mergePullRequest(appId: string, prId: number, author: string): Promise<{ ok: boolean; status: number; error?: string; version?: number; trial?: TrialReport }> {
     if (!(await this.ensureApp(appId))) return { ok: false, status: 404, error: `Unknown app: ${appId}` };
-    const rows = this.sqlExec<{ id: number; note: string; changes_json: string | null; status: string }>(
-      "SELECT id, note, changes_json, status FROM pull_requests WHERE app_id = ? AND id = ?",
+    const rows = this.sqlExec<{ id: number; base: number; note: string; changes_json: string | null; status: string }>(
+      "SELECT id, base, note, changes_json, status FROM pull_requests WHERE app_id = ? AND id = ?",
       appId,
       prId,
     );
@@ -1098,13 +1120,14 @@ export class Boot extends DurableObject<BootEnv> {
     if (!pr.changes_json) return { ok: false, status: 400, error: `Pull request #${prId} is prose-only and has no structured changes to merge.` };
 
     const live = await this.getLiveVersion(appId);
+    const baseFiles = await this.getFileBodies(appId, pr.base);
+    const liveFiles = await this.getFileBodies(appId, live.id);
+    if (!baseFiles || !liveFiles) return { ok: false, status: 404, error: `Base version ${pr.base} not found.` };
+    const applied = applyChangesToLive(baseFiles, liveFiles, JSON.parse(pr.changes_json));
+    if (!applied.ok) return { ok: false, status: applied.status, error: applied.error };
+
     const title = pr.note.split("\n")[0].slice(0, 120);
-    const pub = await this.publishVersion(appId, {
-      base: live.id,
-      note: `Merge PR #${prId}: ${title}`,
-      author,
-      changes: JSON.parse(pr.changes_json),
-    });
+    const pub = await this.trialAndWriteVersion(appId, live.id, applied.files, `Merge PR #${prId}: ${title}`, author);
     if (!pub.ok) return pub;
     this.ctx.storage.sql.exec("UPDATE pull_requests SET status = 'merged', merged_version = ? WHERE id = ?", pub.version ?? null, prId);
     return pub;
@@ -1252,7 +1275,7 @@ export class Boot extends DurableObject<BootEnv> {
             },
             {
               name: "merge_pr",
-              description: "Merge a queued patch pull request onto the live version after running pre-publish trials.",
+              description: "Merge a queued patch pull request onto the live version after running pre-publish trials. Fails if it would overwrite files changed since its base version.",
               inputSchema: { type: "object", properties: { id: { type: "integer" } }, required: ["id"] },
             },
             {
@@ -1270,7 +1293,7 @@ export class Boot extends DurableObject<BootEnv> {
             },
             {
               name: "undo",
-              description: "Restore state prior to the specified version.",
+              description: "Reverse the changes made by one version and keep later changes. Fails if a later version changed the same files.",
               inputSchema: { type: "object", properties: { version: { type: "integer" } }, required: ["version"] },
             },
           ],
